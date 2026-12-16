@@ -52,6 +52,7 @@ type Config struct {
 	UpMbps     float64       // uplink wire rate cap in Mbps (0 = unlimited)
 	DownMbps   float64       // downlink wire rate cap in Mbps (0 = unlimited)
 	QueueDepth time.Duration // tail-drop horizon when a rate cap is set (<=0 defaults to 80ms)
+	DropFirst  bool          // apply Markov loss before rate cap (downstream bottleneck); default caps rate first (egress policer)
 
 	IdleTimeout time.Duration // evict idle flows after this duration (0 = 2m, <0 = disabled)
 	PipeBuffer  int           // per-flow direction queue capacity (<=0 defaults to 16384)
@@ -664,6 +665,31 @@ func (e *Emulator) getFlow(cli *net.UDPAddr) (*flow, error) {
 	return f, nil
 }
 
+func admitAndDrop(now time.Time, n int, dropFirst bool, rl *rateLimiter, ml *markovLoss, stats *atomicDirStats) (time.Time, bool) {
+	if dropFirst {
+		if ml.drop() {
+			stats.lossDrop.Add(1)
+			return time.Time{}, false
+		}
+		txBase, ok := rl.admit(now, n)
+		if !ok {
+			stats.queueDrop.Add(1)
+			return time.Time{}, false
+		}
+		return txBase, true
+	}
+	txBase, ok := rl.admit(now, n)
+	if !ok {
+		stats.queueDrop.Add(1)
+		return time.Time{}, false
+	}
+	if ml.drop() {
+		stats.lossDrop.Add(1)
+		return time.Time{}, false
+	}
+	return txBase, true
+}
+
 func (e *Emulator) backLoop(fl *flow) {
 	defer e.wg.Done()
 	defer func() {
@@ -700,14 +726,8 @@ func (e *Emulator) backLoop(fl *flow) {
 		e.dnStats.rxPkts.Add(1)
 		e.dnStats.rxBytes.Add(uint64(n))
 
-		if fl.dnLoss.drop() {
-			e.dnStats.lossDrop.Add(1)
-			e.pool.Put(bp)
-			continue
-		}
-		txBase, ok := e.dnRL.admit(now, n)
+		txBase, ok := admitAndDrop(now, n, e.cfg.DropFirst, e.dnRL, fl.dnLoss, &e.dnStats)
 		if !ok {
-			e.dnStats.queueDrop.Add(1)
 			e.pool.Put(bp)
 			continue
 		}
@@ -752,14 +772,8 @@ func (e *Emulator) frontLoop() {
 		e.upStats.rxPkts.Add(1)
 		e.upStats.rxBytes.Add(uint64(n))
 
-		if f.upLoss.drop() {
-			e.upStats.lossDrop.Add(1)
-			e.pool.Put(bp)
-			continue
-		}
-		txBase, ok := e.upRL.admit(now, n)
+		txBase, ok := admitAndDrop(now, n, e.cfg.DropFirst, e.upRL, f.upLoss, &e.upStats)
 		if !ok {
-			e.upStats.queueDrop.Add(1)
 			e.pool.Put(bp)
 			continue
 		}

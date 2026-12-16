@@ -9,7 +9,7 @@ Useful when you want repeatable A/B benchmarks for UDP/QUIC transports on localh
 - Asymmetric uplink/downlink base delay and uniform `±jitter`
 - Per-flow RTT skew (`-path-skew`, e.g. multi-path tests with different latencies per client port)
 - Fixed-seed Gilbert-Elliott 2-state Markov burst loss (`-loss-corr=0` reduces to exact i.i.d. loss)
-- Optional per-direction wire-rate cap (`-up-mbps` / `-down-mbps`) with a bounded tail-drop queue (`-queue-ms`)
+- Optional per-direction wire-rate cap (`-up-mbps` / `-down-mbps`) with a bounded tail-drop queue (`-queue-ms`); by default rate shaping runs before transit loss (modeling an egress policer; pass `-drop-first` for a downstream bottleneck after a lossy hop)
 - Exact per-direction packet, loss-drop, queue-drop, and wire-rate counters on `SIGUSR1` (Unix), `-stats-interval`, or exit
 
 ## Install
@@ -100,6 +100,7 @@ defer emu.Close()
 | `-loss-corr` | `0` | Gilbert-Elliott burst correlation in `[0, 0.99]` |
 | `-up-mbps` / `-down-mbps` | `0` | Wire rate cap in Mbps (`0` = unlimited) |
 | `-queue-ms` | `80` | Tail-drop queue horizon when rate cap is enabled |
+| `-drop-first` | `false` | Apply loss before rate cap (downstream bottleneck); default caps rate before transit loss |
 | `-idle` | `2m` | Evict idle flows after this duration (`<=0` disables) |
 | `-stats-interval` | `0` | Periodic stats interval (`0` = signal/exit only) |
 | `-seed` | `42` | Deterministic PRNG seed |

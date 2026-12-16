@@ -395,6 +395,68 @@ func TestEmulatorRateCapQueueDrop(t *testing.T) {
 	t.Fatalf("expected uplink queue drops under 1 Mbps cap, got stats: %+v", emu.Stats().Up)
 }
 
+func TestEmulatorLimitFirstVsDropFirst(t *testing.T) {
+	echo, stopEcho := startUDPEcho(t)
+	defer stopEcho()
+
+	runBurst := func(dropFirst bool) DirStats {
+		// 8 Mbps (1000 B/ms) with 20ms queue admits ~21 packets of 972B+28B in an immediate 100-pkt burst.
+		// With 50% transit loss:
+		// - limit-first (DropFirst=false): rate cap bounds (TxPkts + LossDrop) <= ~23, so LossDrop <= ~23 and TxPkts is ~half of admitted.
+		// - drop-first  (DropFirst=true):  loss runs first (~50 LossDrop) before the 8 Mbps queue, leaving ~21 admitted to TxPkts.
+		emu, err := Start(Config{
+			ListenAddr: "127.0.0.1:0",
+			TargetAddr: echo.LocalAddr().String(),
+			UpMbps:     8.0,
+			QueueDepth: 20 * time.Millisecond,
+			UpLoss:     0.50,
+			DropFirst:  dropFirst,
+			Seed:       42,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer emu.Close()
+
+		cli, err := net.DialUDP("udp", nil, emu.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+
+		payload := make([]byte, 972)
+		for i := 0; i < 100; i++ {
+			if _, err := cli.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		deadline := time.Now().Add(time.Second)
+		var st DirStats
+		for time.Now().Before(deadline) {
+			st = emu.Stats().Up
+			if st.RxPkts == 100 && st.TxPkts+st.LossDrop+st.QueueDrop == 100 {
+				return st
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("dropFirst=%v timed out waiting for stats: %+v", dropFirst, st)
+		return DirStats{}
+	}
+
+	limitFirst := runBurst(false)
+	if limitFirst.QueueDrop < 65 || limitFirst.LossDrop > 30 || limitFirst.TxPkts > 25 {
+		t.Fatalf("limit-first (default) unexpected stats: %+v", limitFirst)
+	}
+	if admitted := limitFirst.TxPkts + limitFirst.LossDrop; admitted > 35 {
+		t.Fatalf("limit-first admitted %d > 35 through 8 Mbps / 20ms cap", admitted)
+	}
+
+	dropFirst := runBurst(true)
+	if dropFirst.LossDrop < 35 || dropFirst.QueueDrop < 15 || dropFirst.TxPkts == 0 {
+		t.Fatalf("drop-first unexpected stats: %+v", dropFirst)
+	}
+}
+
 func TestEmulatorSurvivesTransientTargetDown(t *testing.T) {
 	// Reserve an ephemeral localhost port, then close it so the first packet
 	// triggers ICMP Port Unreachable (ECONNREFUSED / WSAECONNRESET) on the

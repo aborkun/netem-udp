@@ -29,6 +29,7 @@ func main() {
 		upMbps        = flag.Float64("up-mbps", 0, "uplink wire rate cap in Mbps (0 = unlimited)")
 		dnMbps        = flag.Float64("down-mbps", 0, "downlink wire rate cap in Mbps (0 = unlimited)")
 		queueMs       = flag.Int("queue-ms", 80, "tail-drop queue depth in ms when a rate cap is set (<=0 defaults to 80ms)")
+		dropFirst     = flag.Bool("drop-first", false, "apply loss before rate cap (downstream bottleneck); default caps rate before transit loss")
 		idle          = flag.Duration("idle", 2*time.Minute, "evict idle flows after this duration (<=0 disables eviction)")
 		statsInterval = flag.Duration("stats-interval", 0, "periodic stats print interval (0 = only on signal/exit)")
 		seed          = flag.Int64("seed", 42, "deterministic PRNG seed")
@@ -58,6 +59,7 @@ func main() {
 		UpMbps:      *upMbps,
 		DownMbps:    *dnMbps,
 		QueueDepth:  time.Duration(*queueMs) * time.Millisecond,
+		DropFirst:   *dropFirst,
 		IdleTimeout: idleTimeout,
 		Seed:        *seed,
 	})
@@ -65,8 +67,8 @@ func main() {
 		log.Fatal(err)
 	}
 
-	log.Printf("netem-udp listening=%s target=%s up=(%v±%v loss=%.1f%% rate=%gM) dn=(%v±%v loss=%.1f%% rate=%gM) skew=%v corr=%.2f seed=%d",
-		emu.Addr(), *targetAddr, *upDelay, *upJitter, *upLoss*100, *upMbps, *dnDelay, *dnJitter, *dnLoss*100, *dnMbps, skews, *lossCorr, *seed)
+	log.Printf("netem-udp listening=%s target=%s up=(%v±%v loss=%.1f%% rate=%gM) dn=(%v±%v loss=%.1f%% rate=%gM) skew=%v corr=%.2f dropFirst=%v seed=%d",
+		emu.Addr(), *targetAddr, *upDelay, *upJitter, *upLoss*100, *upMbps, *dnDelay, *dnJitter, *dnLoss*100, *dnMbps, skews, *lossCorr, *dropFirst, *seed)
 
 	sigCh := make(chan os.Signal, 2)
 	notifySignals(sigCh)
