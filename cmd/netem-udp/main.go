@@ -9,15 +9,24 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	netem "github.com/aborkun/netem-udp"
 )
 
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 func main() {
 	var (
-		listenAddr    = flag.String("listen", "127.0.0.1:14434", "client-facing UDP listen address")
-		targetAddr    = flag.String("target", "127.0.0.1:4434", "upstream UDP server target address")
+		listenAddr    = flag.String("listen", "127.0.0.1:14434", "client-facing UDP listen address (ignored when -route is set)")
+		targetAddr    = flag.String("target", "127.0.0.1:4434", "upstream UDP server target address (ignored when -route is set)")
 		upDelay       = flag.Duration("up-delay", 150*time.Millisecond, "one-way uplink base delay")
 		dnDelay       = flag.Duration("down-delay", 150*time.Millisecond, "one-way downlink base delay")
 		upJitter      = flag.Duration("up-jitter", 0, "uplink uniform +/- jitter")
@@ -32,43 +41,95 @@ func main() {
 		dropFirst     = flag.Bool("drop-first", false, "apply loss before rate cap (downstream bottleneck); default caps rate before transit loss")
 		idle          = flag.Duration("idle", 2*time.Minute, "evict idle flows after this duration (<=0 disables eviction)")
 		statsInterval = flag.Duration("stats-interval", 0, "periodic stats print interval (0 = only on signal/exit)")
+		flowStats     = flag.Bool("flow-stats", false, "also print per-flow counters on stats snapshots and exit")
 		seed          = flag.Int64("seed", 42, "deterministic PRNG seed")
 	)
+	var routeFlags, stepFlags stringList
+	flag.Var(&routeFlags, "route", "repeatable listen=target route sharing the bottleneck (e.g. 127.0.0.1:14431=127.0.0.1:4431)")
+	flag.Var(&stepFlags, "step", "repeatable timed path step <dur>:<key>=<val>[,...] (e.g. 20s:up-delay=90ms,down-delay=90ms)")
 	flag.Parse()
 
 	skews, err := netem.ParseSkewList(*pathSkew)
 	if err != nil {
 		log.Fatalf("invalid -path-skew: %v", err)
 	}
+	var routes []netem.Route
+	for _, spec := range routeFlags {
+		r, err := netem.ParseRoute(spec)
+		if err != nil {
+			log.Fatalf("invalid -route: %v", err)
+		}
+		routes = append(routes, r)
+	}
+	var schedule []netem.PathStep
+	for _, spec := range stepFlags {
+		st, err := netem.ParseStep(spec)
+		if err != nil {
+			log.Fatalf("invalid -step: %v", err)
+		}
+		schedule = append(schedule, st)
+	}
+
 	idleTimeout := *idle
 	if idleTimeout <= 0 {
 		idleTimeout = -1
 	}
 
-	emu, err := netem.Start(netem.Config{
-		ListenAddr:  *listenAddr,
-		TargetAddr:  *targetAddr,
-		UpDelay:     *upDelay,
-		DownDelay:   *dnDelay,
-		UpJitter:    *upJitter,
-		DownJitter:  *dnJitter,
-		PathSkew:    skews,
-		UpLoss:      *upLoss,
-		DownLoss:    *dnLoss,
-		LossCorr:    *lossCorr,
-		UpMbps:      *upMbps,
-		DownMbps:    *dnMbps,
-		QueueDepth:  time.Duration(*queueMs) * time.Millisecond,
-		DropFirst:   *dropFirst,
+	cfg := netem.Config{
+		UpDelay:    *upDelay,
+		DownDelay:  *dnDelay,
+		UpJitter:   *upJitter,
+		DownJitter: *dnJitter,
+		PathSkew:   skews,
+		UpLoss:     *upLoss,
+		DownLoss:   *dnLoss,
+		LossCorr:   *lossCorr,
+		UpMbps:     *upMbps,
+		DownMbps:   *dnMbps,
+		QueueDepth: time.Duration(*queueMs) * time.Millisecond,
+		DropFirst:  *dropFirst,
+		Schedule:   schedule,
+		OnStep: func(idx int, st netem.PathStep) {
+			log.Printf("[NETEM STEP %d] %s", idx, st)
+		},
 		IdleTimeout: idleTimeout,
 		Seed:        *seed,
-	})
+	}
+	if len(routes) > 0 {
+		cfg.Routes = routes
+	} else {
+		cfg.ListenAddr = *listenAddr
+		cfg.TargetAddr = *targetAddr
+	}
+
+	emu, err := netem.Start(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	log.Printf("netem-udp listening=%s target=%s up=(%v±%v loss=%.1f%% rate=%gM) dn=(%v±%v loss=%.1f%% rate=%gM) skew=%v corr=%.2f dropFirst=%v seed=%d",
-		emu.Addr(), *targetAddr, *upDelay, *upJitter, *upLoss*100, *upMbps, *dnDelay, *dnJitter, *dnLoss*100, *dnMbps, skews, *lossCorr, *dropFirst, *seed)
+	if len(routes) > 0 {
+		addrs := emu.Addrs()
+		pairs := make([]string, len(routes))
+		for i, r := range routes {
+			pairs[i] = fmt.Sprintf("%s->%s", addrs[i], r.TargetAddr)
+		}
+		log.Printf("netem-udp routes=[%s] up=(%v±%v loss=%.1f%% rate=%gM) dn=(%v±%v loss=%.1f%% rate=%gM) skew=%v corr=%.2f dropFirst=%v steps=%d seed=%d",
+			strings.Join(pairs, " "), *upDelay, *upJitter, *upLoss*100, *upMbps, *dnDelay, *dnJitter, *dnLoss*100, *dnMbps, skews, *lossCorr, *dropFirst, len(schedule), *seed)
+	} else {
+		log.Printf("netem-udp listening=%s target=%s up=(%v±%v loss=%.1f%% rate=%gM) dn=(%v±%v loss=%.1f%% rate=%gM) skew=%v corr=%.2f dropFirst=%v steps=%d seed=%d",
+			emu.Addr(), *targetAddr, *upDelay, *upJitter, *upLoss*100, *upMbps, *dnDelay, *dnJitter, *dnLoss*100, *dnMbps, skews, *lossCorr, *dropFirst, len(schedule), *seed)
+	}
+
+	showFlows := *flowStats || len(routes) > 1
+	printStats := func(tag string) {
+		st := emu.Stats()
+		fmt.Println(st.Format(tag))
+		if showFlows {
+			if fl := st.FormatFlows(tag); fl != "" {
+				fmt.Println(fl)
+			}
+		}
+	}
 
 	sigCh := make(chan os.Signal, 2)
 	notifySignals(sigCh)
@@ -84,13 +145,13 @@ func main() {
 	for {
 		select {
 		case <-tickC:
-			fmt.Println(emu.Stats().Format("SNAP"))
+			printStats("SNAP")
 		case sig := <-sigCh:
 			if isSnapSignal(sig) {
-				fmt.Println(emu.Stats().Format("SNAP"))
+				printStats("SNAP")
 				continue
 			}
-			fmt.Println(emu.Stats().Format("FINAL"))
+			printStats("FINAL")
 			_ = emu.Close()
 			return
 		}

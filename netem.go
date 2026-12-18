@@ -4,11 +4,14 @@
 // repeatable A/B transport benchmarks without root privileges or network
 // namespaces.
 //
-// It sits in front of a UDP server as a transparent per-flow proxy and applies:
+// It sits in front of one or more UDP servers as a transparent per-flow proxy
+// and applies:
 //   - asymmetric uplink/downlink base delay, uniform jitter, and per-flow RTT skew,
 //   - fixed-seed Gilbert-Elliott 2-state Markov burst loss (corr=0 reduces to i.i.d.),
-//   - optional per-direction wire-rate shaping with a bounded tail-drop queue,
-//   - exact per-direction packet, drop, and wire-rate accounting.
+//   - optional per-direction wire-rate shaping with a bounded tail-drop queue
+//     shared across all flows and routes (for multi-flow fairness benchmarks),
+//   - timed or programmatic mid-run path parameter steps (RTT, loss, rate changes),
+//   - exact global and per-flow packet, drop, and wire-rate accounting.
 package netem
 
 import (
@@ -18,6 +21,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,8 +40,9 @@ const (
 
 // Config controls an Emulator instance.
 type Config struct {
-	ListenAddr string // client-facing UDP address (e.g. "127.0.0.1:14434" or "127.0.0.1:0")
-	TargetAddr string // upstream UDP server address (e.g. "127.0.0.1:4434")
+	ListenAddr string  // single-route client-facing UDP address (e.g. "127.0.0.1:14434" or "127.0.0.1:0")
+	TargetAddr string  // single-route upstream UDP server address (e.g. "127.0.0.1:4434")
+	Routes     []Route // optional multi-route listeners sharing one bottleneck (mutually exclusive with ListenAddr/TargetAddr)
 
 	UpDelay    time.Duration   // one-way client->server base delay
 	DownDelay  time.Duration   // one-way server->client base delay
@@ -54,6 +59,9 @@ type Config struct {
 	QueueDepth time.Duration // tail-drop horizon when a rate cap is set (<=0 defaults to 80ms)
 	DropFirst  bool          // apply Markov loss before rate cap (downstream bottleneck); default caps rate first (egress policer)
 
+	Schedule []PathStep          // optional timed mid-run path changes (sorted by At)
+	OnStep   func(int, PathStep) // optional callback invoked when each scheduled step fires
+
 	IdleTimeout time.Duration // evict idle flows after this duration (0 = 2m, <0 = disabled)
 	PipeBuffer  int           // per-flow direction queue capacity (<=0 defaults to 16384)
 	BufSize     int           // per-packet read buffer size (<=0 defaults to 65535)
@@ -62,11 +70,22 @@ type Config struct {
 
 // Validate checks configuration bounds before binding sockets.
 func (c Config) Validate() error {
-	if c.ListenAddr == "" {
-		return errors.New("netem: ListenAddr is required")
-	}
-	if c.TargetAddr == "" {
-		return errors.New("netem: TargetAddr is required")
+	if len(c.Routes) > 0 {
+		if c.ListenAddr != "" || c.TargetAddr != "" {
+			return errors.New("netem: cannot specify both Routes and ListenAddr/TargetAddr")
+		}
+		for i, r := range c.Routes {
+			if r.ListenAddr == "" || r.TargetAddr == "" {
+				return fmt.Errorf("netem: route[%d] requires both ListenAddr and TargetAddr", i)
+			}
+		}
+	} else {
+		if c.ListenAddr == "" {
+			return errors.New("netem: ListenAddr is required")
+		}
+		if c.TargetAddr == "" {
+			return errors.New("netem: TargetAddr is required")
+		}
 	}
 	if c.UpDelay < 0 || c.DownDelay < 0 || c.UpDelay > maxDurationArg || c.DownDelay > maxDurationArg {
 		return errors.New("netem: delays out of range")
@@ -94,6 +113,11 @@ func (c Config) Validate() error {
 	}
 	if c.QueueDepth < 0 || c.QueueDepth > maxDurationArg {
 		return errors.New("netem: QueueDepth out of range")
+	}
+	for i, step := range c.Schedule {
+		if err := step.Validate(); err != nil {
+			return fmt.Errorf("netem: schedule[%d]: %w", i, err)
+		}
 	}
 	return nil
 }
@@ -145,12 +169,23 @@ func (d DirStats) LossPercent() float64 {
 	return 100 * float64(d.LossDrop+d.QueueDrop) / float64(d.RxPkts)
 }
 
+// FlowStats holds counters for one active client flow.
+type FlowStats struct {
+	Index  uint64
+	Route  int
+	Client string
+	Target string
+	Up     DirStats
+	Down   DirStats
+}
+
 // Stats is a point-in-time snapshot across both directions.
 type Stats struct {
 	Elapsed time.Duration
 	Flows   uint64
 	Up      DirStats
 	Down    DirStats
+	PerFlow []FlowStats
 }
 
 // Format renders a compact single-line summary suitable for logs and scripts.
@@ -164,6 +199,29 @@ func (s Stats) Format(tag string) string {
 		s.Up.RxPkts, s.Up.TxPkts, s.Up.LossDrop, s.Up.QueueDrop, s.Up.LossPercent(), float64(s.Up.RxBytes)*8/(el*1e6),
 		s.Down.RxPkts, s.Down.TxPkts, s.Down.LossDrop, s.Down.QueueDrop, s.Down.LossPercent(), float64(s.Down.RxBytes)*8/(el*1e6),
 	)
+}
+
+// FormatFlows renders per-flow lines ordered by arrival index.
+func (s Stats) FormatFlows(tag string) string {
+	if len(s.PerFlow) == 0 {
+		return ""
+	}
+	el := s.Elapsed.Seconds()
+	if el <= 0 {
+		el = 1e-9
+	}
+	var b strings.Builder
+	for i, fl := range s.PerFlow {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "[NETEM %s FLOW %d] route=%d %s->%s | UP rx=%d tx=%d lossDrop=%d qDrop=%d (%.2f%%) tx=%.2fMbps | DN rx=%d tx=%d lossDrop=%d qDrop=%d (%.2f%%) tx=%.2fMbps",
+			tag, fl.Index, fl.Route, fl.Client, fl.Target,
+			fl.Up.RxPkts, fl.Up.TxPkts, fl.Up.LossDrop, fl.Up.QueueDrop, fl.Up.LossPercent(), float64(fl.Up.TxBytes)*8/(el*1e6),
+			fl.Down.RxPkts, fl.Down.TxPkts, fl.Down.LossDrop, fl.Down.QueueDrop, fl.Down.LossPercent(), float64(fl.Down.TxBytes)*8/(el*1e6),
+		)
+	}
+	return b.String()
 }
 
 type atomicDirStats struct {
@@ -187,13 +245,14 @@ func (a *atomicDirStats) snapshot() DirStats {
 }
 
 type schedPkt struct {
-	due   time.Time
-	seq   uint64
-	bp    *[]byte
-	n     int
-	dst   *net.UDPAddr // non-nil when sending via shared front socket (server->client)
-	conn  *net.UDPConn
-	stats *atomicDirStats
+	due       time.Time
+	seq       uint64
+	bp        *[]byte
+	n         int
+	dst       *net.UDPAddr // non-nil when sending via shared front socket (server->client)
+	conn      *net.UDPConn
+	stats     *atomicDirStats
+	flowStats *atomicDirStats
 }
 
 type pktHeap []schedPkt
@@ -226,6 +285,7 @@ func (h *pktHeap) Pop() any {
 // transitions are independent and drops are exact i.i.d. Bernoulli(loss).
 type markovLoss struct {
 	loss  float64
+	corr  float64
 	pG2B  float64
 	pB2B  float64
 	inBad bool
@@ -233,6 +293,12 @@ type markovLoss struct {
 }
 
 func newMarkovLoss(loss, corr float64, seed1, seed2 uint64) *markovLoss {
+	ml := &markovLoss{rng: rand.New(rand.NewPCG(seed1, seed2))}
+	ml.sync(loss, corr)
+	return ml
+}
+
+func (m *markovLoss) sync(loss, corr float64) {
 	if loss < 0 {
 		loss = 0
 	}
@@ -245,17 +311,19 @@ func newMarkovLoss(loss, corr float64, seed1, seed2 uint64) *markovLoss {
 	if corr > 0.99 {
 		corr = 0.99
 	}
-	rng := rand.New(rand.NewPCG(seed1, seed2))
-	ml := &markovLoss{
-		loss: loss,
-		pG2B: (1 - corr) * loss,
-		pB2B: loss + corr*(1-loss),
-		rng:  rng,
+	if m.loss == loss && m.corr == corr {
+		return
 	}
-	if loss > 0 {
-		ml.inBad = rng.Float64() < loss
+	lossChanged := m.loss != loss
+	m.loss = loss
+	m.corr = corr
+	m.pG2B = (1 - corr) * loss
+	m.pB2B = loss + corr*(1-loss)
+	if loss <= 0 {
+		m.inBad = false
+	} else if lossChanged {
+		m.inBad = m.rng.Float64() < loss
 	}
-	return ml
 }
 
 func (m *markovLoss) drop() bool {
@@ -272,6 +340,7 @@ func (m *markovLoss) drop() bool {
 }
 
 type rateLimiter struct {
+	active   atomic.Bool
 	mu       sync.Mutex
 	bps      float64       // bytes per second (0 = unlimited)
 	maxQueue time.Duration // tail-drop horizon
@@ -279,18 +348,34 @@ type rateLimiter struct {
 }
 
 func newRateLimiter(mbps float64, maxQueue time.Duration) *rateLimiter {
+	rl := &rateLimiter{}
+	rl.configure(mbps, maxQueue)
+	return rl
+}
+
+func (r *rateLimiter) configure(mbps float64, maxQueue time.Duration) {
+	r.mu.Lock()
 	if mbps <= 0 {
-		return nil
+		r.bps = 0
+		r.maxQueue = maxQueue
+		r.nextTx = time.Time{}
+		r.active.Store(false)
+	} else {
+		r.bps = mbps * 1e6 / 8.0
+		r.maxQueue = maxQueue
+		r.active.Store(true)
 	}
-	return &rateLimiter{
-		bps:      mbps * 1e6 / 8.0,
-		maxQueue: maxQueue,
-	}
+	r.mu.Unlock()
 }
 
 // admit returns (txTime, ok). Returns ok=false on tail-drop queue overflow.
 func (r *rateLimiter) admit(now time.Time, wireBytes int) (time.Time, bool) {
-	if r == nil {
+	if r == nil || !r.active.Load() {
+		return now, true
+	}
+	r.mu.Lock()
+	if r.bps <= 0 {
+		r.mu.Unlock()
 		return now, true
 	}
 	serNs := float64(wireBytes+ipUDPOverheadBytes) / r.bps * float64(time.Second)
@@ -300,7 +385,6 @@ func (r *rateLimiter) admit(now time.Time, wireBytes int) (time.Time, bool) {
 	} else {
 		ser = time.Duration(serNs)
 	}
-	r.mu.Lock()
 	if r.nextTx.Before(now) {
 		r.nextTx = now
 	}
@@ -418,9 +502,15 @@ func (p *pipe) run() {
 			} else {
 				_, werr = pkt.conn.Write((*pkt.bp)[:pkt.n])
 			}
-			if werr == nil && pkt.stats != nil {
-				pkt.stats.txPkts.Add(1)
-				pkt.stats.txBytes.Add(uint64(pkt.n))
+			if werr == nil {
+				if pkt.stats != nil {
+					pkt.stats.txPkts.Add(1)
+					pkt.stats.txBytes.Add(uint64(pkt.n))
+				}
+				if pkt.flowStats != nil {
+					pkt.flowStats.txPkts.Add(1)
+					pkt.flowStats.txBytes.Add(uint64(pkt.n))
+				}
 			}
 			p.pool.Put(pkt.bp)
 			if h.Len() > 0 && h[0].due.After(now) {
@@ -463,8 +553,32 @@ func (p *pipe) close() {
 	})
 }
 
+type linkParams struct {
+	upDelay    time.Duration
+	downDelay  time.Duration
+	upJitter   time.Duration
+	downJitter time.Duration
+	upLoss     float64
+	downLoss   float64
+	lossCorr   float64
+	upMbps     float64
+	downMbps   float64
+	queueDepth time.Duration
+	dropFirst  bool
+}
+
+type routeBinding struct {
+	idx    int
+	front  *net.UDPConn
+	taddr  *net.UDPAddr
+	target string
+}
+
 type flow struct {
 	idx      uint64
+	routeIdx int
+	front    *net.UDPConn
+	target   string
 	key      string
 	cliAddr  *net.UDPAddr
 	backConn *net.UDPConn
@@ -475,6 +589,8 @@ type flow struct {
 	dnRng    *rand.Rand
 	upPipe   *pipe
 	dnPipe   *pipe
+	upStats  atomicDirStats
+	dnStats  atomicDirStats
 	lastSeen atomic.Int64
 }
 
@@ -482,14 +598,16 @@ type flow struct {
 type Emulator struct {
 	cfg       Config
 	skews     []time.Duration
-	front     *net.UDPConn
-	taddr     *net.UDPAddr
+	routes    []*routeBinding
 	upRL      *rateLimiter
 	dnRL      *rateLimiter
 	upStats   atomicDirStats
 	dnStats   atomicDirStats
 	startTime time.Time
 	pool      sync.Pool
+
+	stepMu sync.Mutex
+	params atomic.Pointer[linkParams]
 
 	mu      sync.Mutex
 	closed  bool
@@ -501,7 +619,7 @@ type Emulator struct {
 	wg        sync.WaitGroup
 }
 
-// Start resolves addresses, binds the client-facing UDP socket, and starts
+// Start resolves addresses, binds the client-facing UDP socket(s), and starts
 // forwarding packets according to cfg. Call Close to stop cleanly.
 func Start(cfg Config) (*Emulator, error) {
 	if err := cfg.Validate(); err != nil {
@@ -528,33 +646,66 @@ func Start(cfg Config) (*Emulator, error) {
 		skews = append([]time.Duration(nil), skews...)
 	}
 
-	laddr, err := net.ResolveUDPAddr("udp", cfg.ListenAddr)
-	if err != nil {
-		return nil, fmt.Errorf("netem: resolve listen: %w", err)
+	routeSpecs := cfg.Routes
+	if len(routeSpecs) == 0 {
+		routeSpecs = []Route{{ListenAddr: cfg.ListenAddr, TargetAddr: cfg.TargetAddr}}
 	}
-	taddr, err := net.ResolveUDPAddr("udp", cfg.TargetAddr)
-	if err != nil {
-		return nil, fmt.Errorf("netem: resolve target: %w", err)
+	routes := make([]*routeBinding, 0, len(routeSpecs))
+	closeBound := func() {
+		for _, rb := range routes {
+			_ = rb.front.Close()
+		}
 	}
-	front, err := net.ListenUDP("udp", laddr)
-	if err != nil {
-		return nil, fmt.Errorf("netem: listen udp: %w", err)
+	for i, r := range routeSpecs {
+		laddr, err := net.ResolveUDPAddr("udp", r.ListenAddr)
+		if err != nil {
+			closeBound()
+			return nil, fmt.Errorf("netem: resolve listen[%d]: %w", i, err)
+		}
+		taddr, err := net.ResolveUDPAddr("udp", r.TargetAddr)
+		if err != nil {
+			closeBound()
+			return nil, fmt.Errorf("netem: resolve target[%d]: %w", i, err)
+		}
+		front, err := net.ListenUDP("udp", laddr)
+		if err != nil {
+			closeBound()
+			return nil, fmt.Errorf("netem: listen udp[%d]: %w", i, err)
+		}
+		_ = front.SetReadBuffer(16 << 20)
+		_ = front.SetWriteBuffer(16 << 20)
+		routes = append(routes, &routeBinding{
+			idx:    i,
+			front:  front,
+			taddr:  taddr,
+			target: r.TargetAddr,
+		})
 	}
-	_ = front.SetReadBuffer(16 << 20)
-	_ = front.SetWriteBuffer(16 << 20)
 
 	bufSize := cfg.BufSize
 	e := &Emulator{
 		cfg:       cfg,
 		skews:     skews,
-		front:     front,
-		taddr:     taddr,
+		routes:    routes,
 		upRL:      newRateLimiter(cfg.UpMbps, cfg.QueueDepth),
 		dnRL:      newRateLimiter(cfg.DownMbps, cfg.QueueDepth),
 		startTime: time.Now(),
 		flows:     make(map[string]*flow),
 		done:      make(chan struct{}),
 	}
+	e.params.Store(&linkParams{
+		upDelay:    cfg.UpDelay,
+		downDelay:  cfg.DownDelay,
+		upJitter:   cfg.UpJitter,
+		downJitter: cfg.DownJitter,
+		upLoss:     cfg.UpLoss,
+		downLoss:   cfg.DownLoss,
+		lossCorr:   cfg.LossCorr,
+		upMbps:     cfg.UpMbps,
+		downMbps:   cfg.DownMbps,
+		queueDepth: cfg.QueueDepth,
+		dropFirst:  cfg.DropFirst,
+	})
 	e.pool = sync.Pool{
 		New: func() any {
 			b := make([]byte, bufSize)
@@ -562,27 +713,183 @@ func Start(cfg Config) (*Emulator, error) {
 		},
 	}
 
-	e.wg.Add(1)
-	go e.frontLoop()
+	var futureSteps []PathStep
+	if len(cfg.Schedule) > 0 {
+		sched := append([]PathStep(nil), cfg.Schedule...)
+		slices.SortStableFunc(sched, func(a, b PathStep) int {
+			if a.At < b.At {
+				return -1
+			}
+			if a.At > b.At {
+				return 1
+			}
+			return 0
+		})
+		for i, step := range sched {
+			if step.At == 0 {
+				e.applyValidated(step)
+				if cfg.OnStep != nil {
+					cfg.OnStep(i, step)
+				}
+			} else {
+				futureSteps = append(futureSteps, step)
+			}
+		}
+	}
+
+	for _, rb := range routes {
+		e.wg.Add(1)
+		go e.frontLoop(rb)
+	}
 	if cfg.IdleTimeout > 0 {
 		e.wg.Add(1)
 		go e.reaperLoop()
 	}
+	if len(futureSteps) > 0 {
+		appliedZero := len(cfg.Schedule) - len(futureSteps)
+		e.wg.Add(1)
+		go e.scheduleLoop(futureSteps, appliedZero)
+	}
 	return e, nil
 }
 
-// Addr returns the bound client-facing UDP address (useful with port 0).
+// Addr returns the first bound client-facing UDP address (useful with port 0).
 func (e *Emulator) Addr() *net.UDPAddr {
-	return e.front.LocalAddr().(*net.UDPAddr)
+	return e.routes[0].front.LocalAddr().(*net.UDPAddr)
 }
 
-// Stats returns a point-in-time snapshot of packet/drop/byte counters.
+// Addrs returns all bound client-facing UDP addresses in route order.
+func (e *Emulator) Addrs() []*net.UDPAddr {
+	out := make([]*net.UDPAddr, len(e.routes))
+	for i, rb := range e.routes {
+		out[i] = rb.front.LocalAddr().(*net.UDPAddr)
+	}
+	return out
+}
+
+// Apply immediately updates the active path parameters using all non-nil fields
+// of step. Safe to call concurrently while packets are flowing.
+func (e *Emulator) Apply(step PathStep) error {
+	if err := step.Validate(); err != nil {
+		return err
+	}
+	e.applyValidated(step)
+	return nil
+}
+
+func (e *Emulator) applyValidated(step PathStep) {
+	e.stepMu.Lock()
+	cur := *e.params.Load()
+	rlChanged := false
+	if step.UpDelay != nil {
+		cur.upDelay = *step.UpDelay
+	}
+	if step.DownDelay != nil {
+		cur.downDelay = *step.DownDelay
+	}
+	if step.UpJitter != nil {
+		cur.upJitter = *step.UpJitter
+	}
+	if step.DownJitter != nil {
+		cur.downJitter = *step.DownJitter
+	}
+	if step.UpLoss != nil {
+		cur.upLoss = *step.UpLoss
+	}
+	if step.DownLoss != nil {
+		cur.downLoss = *step.DownLoss
+	}
+	if step.LossCorr != nil {
+		cur.lossCorr = *step.LossCorr
+	}
+	if step.UpMbps != nil {
+		cur.upMbps = *step.UpMbps
+		rlChanged = true
+	}
+	if step.DownMbps != nil {
+		cur.downMbps = *step.DownMbps
+		rlChanged = true
+	}
+	if step.QueueDepth != nil {
+		cur.queueDepth = *step.QueueDepth
+		rlChanged = true
+	}
+	if step.DropFirst != nil {
+		cur.dropFirst = *step.DropFirst
+	}
+	if rlChanged {
+		e.upRL.configure(cur.upMbps, cur.queueDepth)
+		e.dnRL.configure(cur.downMbps, cur.queueDepth)
+	}
+	next := cur
+	e.params.Store(&next)
+	e.stepMu.Unlock()
+}
+
+func (e *Emulator) scheduleLoop(steps []PathStep, baseIdx int) {
+	defer e.wg.Done()
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	for i, step := range steps {
+		wait := time.Until(e.startTime.Add(step.At))
+		if wait > 0 {
+			timer.Reset(wait)
+			select {
+			case <-timer.C:
+			case <-e.done:
+				return
+			}
+		} else {
+			select {
+			case <-e.done:
+				return
+			default:
+			}
+		}
+		e.applyValidated(step)
+		if e.cfg.OnStep != nil {
+			e.cfg.OnStep(baseIdx+i, step)
+		}
+	}
+}
+
+// Stats returns a point-in-time snapshot of global and per-flow counters.
 func (e *Emulator) Stats() Stats {
+	e.mu.Lock()
+	perFlow := make([]FlowStats, 0, len(e.flows))
+	for _, f := range e.flows {
+		perFlow = append(perFlow, FlowStats{
+			Index:  f.idx,
+			Route:  f.routeIdx,
+			Client: f.cliAddr.String(),
+			Target: f.target,
+			Up:     f.upStats.snapshot(),
+			Down:   f.dnStats.snapshot(),
+		})
+	}
+	e.mu.Unlock()
+	slices.SortFunc(perFlow, func(a, b FlowStats) int {
+		if a.Index < b.Index {
+			return -1
+		}
+		if a.Index > b.Index {
+			return 1
+		}
+		return 0
+	})
 	return Stats{
 		Elapsed: time.Since(e.startTime),
 		Flows:   e.flowSeq.Load(),
 		Up:      e.upStats.snapshot(),
 		Down:    e.dnStats.snapshot(),
+		PerFlow: perFlow,
 	}
 }
 
@@ -601,7 +908,11 @@ func (e *Emulator) Close() error {
 		e.mu.Unlock()
 
 		close(e.done)
-		err = e.front.Close()
+		for _, rb := range e.routes {
+			if cerr := rb.front.Close(); cerr != nil && err == nil {
+				err = cerr
+			}
+		}
 		for _, f := range flows {
 			f.upPipe.close()
 			_ = f.backConn.Close()
@@ -621,8 +932,8 @@ func jitterOf(rng *rand.Rand, j time.Duration) time.Duration {
 	return time.Duration(rng.Int64N(int64(2*j+1))) - j
 }
 
-func (e *Emulator) getFlow(cli *net.UDPAddr) (*flow, error) {
-	key := cli.String()
+func (e *Emulator) getFlow(rb *routeBinding, cli *net.UDPAddr) (*flow, error) {
+	key := strconv.Itoa(rb.idx) + ":" + cli.String()
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -633,7 +944,7 @@ func (e *Emulator) getFlow(cli *net.UDPAddr) (*flow, error) {
 		return f, nil
 	}
 	idx := e.flowSeq.Add(1) - 1
-	back, err := net.DialUDP("udp", nil, e.taddr)
+	back, err := net.DialUDP("udp", nil, rb.taddr)
 	if err != nil {
 		e.mu.Unlock()
 		return nil, err
@@ -641,16 +952,20 @@ func (e *Emulator) getFlow(cli *net.UDPAddr) (*flow, error) {
 	_ = back.SetReadBuffer(16 << 20)
 	_ = back.SetWriteBuffer(16 << 20)
 
+	lp := e.params.Load()
 	cliCopy := &net.UDPAddr{IP: append(net.IP(nil), cli.IP...), Port: cli.Port, Zone: cli.Zone}
 	sBase := uint64(e.cfg.Seed) ^ (idx * 0x9e3779b97f4a7c15)
 	f := &flow{
 		idx:      idx,
+		routeIdx: rb.idx,
+		front:    rb.front,
+		target:   rb.target,
 		key:      key,
 		cliAddr:  cliCopy,
 		backConn: back,
 		skew:     e.skews[int(idx)%len(e.skews)],
-		upLoss:   newMarkovLoss(e.cfg.UpLoss, e.cfg.LossCorr, sBase^1, sBase+17),
-		dnLoss:   newMarkovLoss(e.cfg.DownLoss, e.cfg.LossCorr, sBase^2, sBase+31),
+		upLoss:   newMarkovLoss(lp.upLoss, lp.lossCorr, sBase^1, sBase+17),
+		dnLoss:   newMarkovLoss(lp.downLoss, lp.lossCorr, sBase^2, sBase+31),
 		upRng:    rand.New(rand.NewPCG(sBase^3, sBase+47)),
 		dnRng:    rand.New(rand.NewPCG(sBase^4, sBase+61)),
 		upPipe:   newPipe(e.cfg.PipeBuffer, &e.pool, &e.wg),
@@ -665,15 +980,21 @@ func (e *Emulator) getFlow(cli *net.UDPAddr) (*flow, error) {
 	return f, nil
 }
 
-func admitAndDrop(now time.Time, n int, dropFirst bool, rl *rateLimiter, ml *markovLoss, stats *atomicDirStats) (time.Time, bool) {
+func admitAndDrop(now time.Time, n int, dropFirst bool, rl *rateLimiter, ml *markovLoss, stats, flowStats *atomicDirStats) (time.Time, bool) {
 	if dropFirst {
 		if ml.drop() {
 			stats.lossDrop.Add(1)
+			if flowStats != nil {
+				flowStats.lossDrop.Add(1)
+			}
 			return time.Time{}, false
 		}
 		txBase, ok := rl.admit(now, n)
 		if !ok {
 			stats.queueDrop.Add(1)
+			if flowStats != nil {
+				flowStats.queueDrop.Add(1)
+			}
 			return time.Time{}, false
 		}
 		return txBase, true
@@ -681,10 +1002,16 @@ func admitAndDrop(now time.Time, n int, dropFirst bool, rl *rateLimiter, ml *mar
 	txBase, ok := rl.admit(now, n)
 	if !ok {
 		stats.queueDrop.Add(1)
+		if flowStats != nil {
+			flowStats.queueDrop.Add(1)
+		}
 		return time.Time{}, false
 	}
 	if ml.drop() {
 		stats.lossDrop.Add(1)
+		if flowStats != nil {
+			flowStats.lossDrop.Add(1)
+		}
 		return time.Time{}, false
 	}
 	return txBase, true
@@ -725,29 +1052,34 @@ func (e *Emulator) backLoop(fl *flow) {
 		fl.lastSeen.Store(now.UnixNano())
 		e.dnStats.rxPkts.Add(1)
 		e.dnStats.rxBytes.Add(uint64(n))
+		fl.dnStats.rxPkts.Add(1)
+		fl.dnStats.rxBytes.Add(uint64(n))
 
-		txBase, ok := admitAndDrop(now, n, e.cfg.DropFirst, e.dnRL, fl.dnLoss, &e.dnStats)
+		lp := e.params.Load()
+		fl.dnLoss.sync(lp.downLoss, lp.lossCorr)
+		txBase, ok := admitAndDrop(now, n, lp.dropFirst, e.dnRL, fl.dnLoss, &e.dnStats, &fl.dnStats)
 		if !ok {
 			e.pool.Put(bp)
 			continue
 		}
-		due := txBase.Add(e.cfg.DownDelay + fl.skew + jitterOf(fl.dnRng, e.cfg.DownJitter))
+		due := txBase.Add(lp.downDelay + fl.skew + jitterOf(fl.dnRng, lp.downJitter))
 		if due.Before(now) {
 			due = now
 		}
-		if !fl.dnPipe.enqueue(schedPkt{due: due, bp: bp, n: n, dst: fl.cliAddr, conn: e.front, stats: &e.dnStats}) {
+		if !fl.dnPipe.enqueue(schedPkt{due: due, bp: bp, n: n, dst: fl.cliAddr, conn: fl.front, stats: &e.dnStats, flowStats: &fl.dnStats}) {
 			e.dnStats.queueDrop.Add(1)
+			fl.dnStats.queueDrop.Add(1)
 			e.pool.Put(bp)
 			continue
 		}
 	}
 }
 
-func (e *Emulator) frontLoop() {
+func (e *Emulator) frontLoop(rb *routeBinding) {
 	defer e.wg.Done()
 	for {
 		bp := e.pool.Get().(*[]byte)
-		n, cliAddr, err := e.front.ReadFromUDP(*bp)
+		n, cliAddr, err := rb.front.ReadFromUDP(*bp)
 		if err != nil {
 			e.pool.Put(bp)
 			select {
@@ -757,7 +1089,7 @@ func (e *Emulator) frontLoop() {
 				continue
 			}
 		}
-		f, err := e.getFlow(cliAddr)
+		f, err := e.getFlow(rb, cliAddr)
 		if err != nil {
 			e.pool.Put(bp)
 			select {
@@ -771,18 +1103,23 @@ func (e *Emulator) frontLoop() {
 		f.lastSeen.Store(now.UnixNano())
 		e.upStats.rxPkts.Add(1)
 		e.upStats.rxBytes.Add(uint64(n))
+		f.upStats.rxPkts.Add(1)
+		f.upStats.rxBytes.Add(uint64(n))
 
-		txBase, ok := admitAndDrop(now, n, e.cfg.DropFirst, e.upRL, f.upLoss, &e.upStats)
+		lp := e.params.Load()
+		f.upLoss.sync(lp.upLoss, lp.lossCorr)
+		txBase, ok := admitAndDrop(now, n, lp.dropFirst, e.upRL, f.upLoss, &e.upStats, &f.upStats)
 		if !ok {
 			e.pool.Put(bp)
 			continue
 		}
-		due := txBase.Add(e.cfg.UpDelay + f.skew + jitterOf(f.upRng, e.cfg.UpJitter))
+		due := txBase.Add(lp.upDelay + f.skew + jitterOf(f.upRng, lp.upJitter))
 		if due.Before(now) {
 			due = now
 		}
-		if !f.upPipe.enqueue(schedPkt{due: due, bp: bp, n: n, conn: f.backConn, stats: &e.upStats}) {
+		if !f.upPipe.enqueue(schedPkt{due: due, bp: bp, n: n, conn: f.backConn, stats: &e.upStats, flowStats: &f.upStats}) {
 			e.upStats.queueDrop.Add(1)
+			f.upStats.queueDrop.Add(1)
 			e.pool.Put(bp)
 			continue
 		}

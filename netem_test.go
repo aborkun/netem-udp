@@ -527,3 +527,266 @@ func TestEmulatorSurvivesTransientTargetDown(t *testing.T) {
 	}
 	t.Fatalf("flow blackholed after transient ICMP error; stats=%+v", emu.Stats())
 }
+
+func TestParseRouteAndParseStep(t *testing.T) {
+	r, err := ParseRoute("127.0.0.1:14431=127.0.0.1:4431")
+	if err != nil || r.ListenAddr != "127.0.0.1:14431" || r.TargetAddr != "127.0.0.1:4431" {
+		t.Fatalf("ParseRoute valid = (%+v, %v)", r, err)
+	}
+	for _, bad := range []string{"", "127.0.0.1:14431", "=127.0.0.1:4431", "127.0.0.1:14431="} {
+		if _, err := ParseRoute(bad); err == nil {
+			t.Fatalf("ParseRoute(%q) expected error", bad)
+		}
+	}
+
+	st, err := ParseStep("20s:up-delay=90ms,down-delay=110ms,up-jitter=5ms,down-jitter=6ms,up-loss=0.1,down-loss=0.2,loss-corr=0.4,up-mbps=50,down-mbps=60,queue-ms=120,drop-first=true")
+	if err != nil {
+		t.Fatalf("ParseStep valid failed: %v", err)
+	}
+	if st.At != 20*time.Second || *st.UpDelay != 90*time.Millisecond || *st.DownDelay != 110*time.Millisecond ||
+		*st.UpJitter != 5*time.Millisecond || *st.DownJitter != 6*time.Millisecond ||
+		*st.UpLoss != 0.1 || *st.DownLoss != 0.2 || *st.LossCorr != 0.4 ||
+		*st.UpMbps != 50 || *st.DownMbps != 60 || *st.QueueDepth != 120*time.Millisecond || !*st.DropFirst {
+		t.Fatalf("ParseStep decoded unexpected values: %+v", st)
+	}
+	if s := st.String(); !strings.Contains(s, "at=20s") || !strings.Contains(s, "up-delay=90ms") || !strings.Contains(s, "drop-first=true") {
+		t.Fatalf("unexpected PathStep.String(): %q", s)
+	}
+
+	for _, bad := range []string{
+		"20s",
+		"bad:up-delay=10ms",
+		"-1s:up-delay=10ms",
+		"10s:",
+		"10s:up-delay",
+		"10s:unknown=1",
+		"10s:up-loss=1.0",
+		"10s:loss-corr=0.999",
+		"10s:down-mbps=-5",
+		"10s:queue-ms=0",
+		"10s:drop-first=maybe",
+	} {
+		if _, err := ParseStep(bad); err == nil {
+			t.Fatalf("ParseStep(%q) expected error", bad)
+		}
+	}
+
+	// Mixing Routes and ListenAddr/TargetAddr must fail validation.
+	mixed := Config{
+		ListenAddr: "127.0.0.1:0",
+		TargetAddr: "127.0.0.1:9",
+		Routes:     []Route{{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:10"}},
+	}
+	if err := mixed.Validate(); err == nil {
+		t.Fatal("expected error when both Routes and ListenAddr/TargetAddr are set")
+	}
+}
+
+func TestEmulatorMultiRouteSharedBottleneckAndPerFlowStats(t *testing.T) {
+	echoA, stopA := startUDPEcho(t)
+	defer stopA()
+	echoB, stopB := startUDPEcho(t)
+	defer stopB()
+
+	// 8 Mbps (1000 B/ms) with 15 ms queue admits ~16 packets of 972B+28B in one burst
+	// across BOTH routes combined. Sending 20 packets on route 0 + 20 on route 1 back-to-back
+	// must contend on the shared uplink queue and trigger queue drops.
+	emu, err := Start(Config{
+		Routes: []Route{
+			{ListenAddr: "127.0.0.1:0", TargetAddr: echoA.LocalAddr().String()},
+			{ListenAddr: "127.0.0.1:0", TargetAddr: echoB.LocalAddr().String()},
+		},
+		UpMbps:     8.0,
+		QueueDepth: 15 * time.Millisecond,
+		Seed:       77,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer emu.Close()
+
+	addrs := emu.Addrs()
+	if len(addrs) != 2 || addrs[0].Port == addrs[1].Port {
+		t.Fatalf("Addrs() = %v, want 2 distinct ports", addrs)
+	}
+
+	cliA, err := net.DialUDP("udp", nil, addrs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliA.Close()
+	cliB, err := net.DialUDP("udp", nil, addrs[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliB.Close()
+
+	payload := make([]byte, 972)
+	for i := 0; i < 20; i++ {
+		if _, err := cliA.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cliB.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deadline := time.Now().Add(time.Second)
+	var st Stats
+	for time.Now().Before(deadline) {
+		st = emu.Stats()
+		if st.Up.RxPkts == 40 && st.Up.TxPkts+st.Up.QueueDrop == 40 && len(st.PerFlow) == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if st.Up.RxPkts != 40 || st.Up.QueueDrop == 0 {
+		t.Fatalf("expected shared bottleneck queue drops for 40-pkt burst: %+v", st.Up)
+	}
+	if st.Up.TxPkts > 22 {
+		t.Fatalf("shared 8 Mbps / 15 ms cap admitted too many packets: %d", st.Up.TxPkts)
+	}
+	if len(st.PerFlow) != 2 {
+		t.Fatalf("PerFlow len = %d, want 2", len(st.PerFlow))
+	}
+	sumRx := st.PerFlow[0].Up.RxPkts + st.PerFlow[1].Up.RxPkts
+	sumTx := st.PerFlow[0].Up.TxPkts + st.PerFlow[1].Up.TxPkts
+	sumQDrop := st.PerFlow[0].Up.QueueDrop + st.PerFlow[1].Up.QueueDrop
+	if sumRx != st.Up.RxPkts || sumTx != st.Up.TxPkts || sumQDrop != st.Up.QueueDrop {
+		t.Fatalf("per-flow sum (%d/%d/%d) != global (%d/%d/%d)",
+			sumRx, sumTx, sumQDrop, st.Up.RxPkts, st.Up.TxPkts, st.Up.QueueDrop)
+	}
+	if st.PerFlow[0].Route == st.PerFlow[1].Route {
+		t.Fatalf("expected flows on distinct routes, got %+v", st.PerFlow)
+	}
+	if formatted := st.FormatFlows("TEST"); !strings.Contains(formatted, "[NETEM TEST FLOW 0]") || !strings.Contains(formatted, "[NETEM TEST FLOW 1]") {
+		t.Fatalf("unexpected FormatFlows output:\n%s", formatted)
+	}
+}
+
+func TestEmulatorScheduledAndDynamicSteps(t *testing.T) {
+	echo, stopEcho := startUDPEcho(t)
+	defer stopEcho()
+
+	d10 := 10 * time.Millisecond
+	d45 := 45 * time.Millisecond
+	stepFired := make(chan int, 4)
+
+	// Pass schedule out of chronological order to verify sorting and At=0 execution.
+	emu, err := Start(Config{
+		ListenAddr: "127.0.0.1:0",
+		TargetAddr: echo.LocalAddr().String(),
+		UpDelay:    time.Millisecond,
+		DownDelay:  time.Millisecond,
+		Schedule: []PathStep{
+			{At: 120 * time.Millisecond, UpDelay: &d45, DownDelay: &d45},
+			{At: 0, UpDelay: &d10, DownDelay: &d10},
+		},
+		OnStep: func(idx int, _ PathStep) {
+			stepFired <- idx
+		},
+		Seed: 99,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer emu.Close()
+
+	cli, err := net.DialUDP("udp", nil, emu.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	measureRTT := func() time.Duration {
+		msg := []byte("rtt-probe")
+		buf := make([]byte, 64)
+		start := time.Now()
+		if _, err := cli.Write(msg); err != nil {
+			t.Fatal(err)
+		}
+		_ = cli.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := cli.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], msg) {
+			t.Fatalf("probe echo failed: n=%d err=%v", n, err)
+		}
+		return time.Since(start)
+	}
+
+	// Step 0 (At=0) must already have set 10ms+10ms = ~20ms RTT.
+	if got := <-stepFired; got != 0 {
+		t.Fatalf("first OnStep idx = %d, want 0", got)
+	}
+	rttBefore := measureRTT()
+	if rttBefore < 15*time.Millisecond || rttBefore > 70*time.Millisecond {
+		t.Fatalf("phase 0 RTT = %v, want ~20ms", rttBefore)
+	}
+
+	// Wait for step 1 (At=120ms) to raise RTT to 45ms+45ms = ~90ms on the SAME existing flow.
+	select {
+	case got := <-stepFired:
+		if got != 1 {
+			t.Fatalf("second OnStep idx = %d, want 1", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for scheduled step 1")
+	}
+	rttAfter := measureRTT()
+	if rttAfter < 80*time.Millisecond {
+		t.Fatalf("phase 1 RTT = %v, want >= 80ms after 45+45ms step", rttAfter)
+	}
+
+	// Programmatically apply loss + rate cap on the same flow, then remove them.
+	zeroDelay := time.Duration(0)
+	lossHalf := 0.50
+	corr := 0.25
+	capMbps := 1.0
+	q10 := 10 * time.Millisecond
+	if err := emu.Apply(PathStep{
+		UpDelay:    &zeroDelay,
+		DownDelay:  &zeroDelay,
+		UpLoss:     &lossHalf,
+		LossCorr:   &corr,
+		UpMbps:     &capMbps,
+		QueueDepth: &q10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := make([]byte, 1000)
+	for i := 0; i < 60; i++ {
+		if _, err := cli.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		st := emu.Stats().Up
+		if st.LossDrop > 0 && st.QueueDrop > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st := emu.Stats().Up
+	if st.LossDrop == 0 || st.QueueDrop == 0 {
+		t.Fatalf("expected both loss and queue drops after dynamic Apply, got %+v", st)
+	}
+
+	// Disable loss and rate cap dynamically and verify clean delivery resumes.
+	zeroFloat := 0.0
+	if err := emu.Apply(PathStep{UpLoss: &zeroFloat, UpMbps: &zeroFloat}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	// Drain any earlier queued echo replies before probing.
+	_ = cli.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+	drain := make([]byte, 2048)
+	for {
+		if _, err := cli.Read(drain); err != nil {
+			break
+		}
+	}
+	if rtt := measureRTT(); rtt > 50*time.Millisecond {
+		t.Fatalf("post-reset RTT = %v, expected low delay after zeroing", rtt)
+	}
+}
