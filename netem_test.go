@@ -5,6 +5,7 @@ package netem
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"math"
 	"net"
 	"strings"
@@ -788,5 +789,120 @@ func TestEmulatorScheduledAndDynamicSteps(t *testing.T) {
 	}
 	if rtt := measureRTT(); rtt > 50*time.Millisecond {
 		t.Fatalf("post-reset RTT = %v, expected low delay after zeroing", rtt)
+	}
+}
+
+func TestRateLimiterPolicerTokenBucket(t *testing.T) {
+	// 8 Mbps = 1 MB/s = 1000 B/ms, burst = 5000 B.
+	// Each 972B payload + 28B header = 1000B => admits exactly 5 packets at t0 with ZERO added delay.
+	rl := newRateLimiterWithMode(8.0, 80*time.Millisecond, RateModePolicer, 5000)
+	t0 := time.Unix(2000, 0)
+
+	admitted := 0
+	dropped := 0
+	for i := 0; i < 10; i++ {
+		tx, ok := rl.admit(t0, 972)
+		if ok {
+			if !tx.Equal(t0) {
+				t.Fatalf("policer pkt %d added delay %v, want 0", i, tx.Sub(t0))
+			}
+			admitted++
+		} else {
+			dropped++
+		}
+	}
+	if admitted != 5 || dropped != 5 {
+		t.Fatalf("policer burst admitted=%d dropped=%d, want 5/5", admitted, dropped)
+	}
+
+	// After 2ms, 2000B of tokens refill => admits 2 more packets, drops the 3rd.
+	t1 := t0.Add(2 * time.Millisecond)
+	if tx, ok := rl.admit(t1, 972); !ok || !tx.Equal(t1) {
+		t.Fatalf("refill pkt 1 = (%v, %v), want (t1, true)", tx, ok)
+	}
+	if tx, ok := rl.admit(t1, 972); !ok || !tx.Equal(t1) {
+		t.Fatalf("refill pkt 2 = (%v, %v), want (t1, true)", tx, ok)
+	}
+	if _, ok := rl.admit(t1, 972); ok {
+		t.Fatal("refill pkt 3 should be dropped by policer")
+	}
+}
+
+func TestEmulatorPolicerZeroQueueDelayAndJSONStats(t *testing.T) {
+	echo, stopEcho := startUDPEcho(t)
+	defer stopEcho()
+
+	// 8 Mbps policer with 5000B burst and 10ms base one-way delay.
+	emu, err := Start(Config{
+		ListenAddr: "127.0.0.1:0",
+		TargetAddr: echo.LocalAddr().String(),
+		UpDelay:    10 * time.Millisecond,
+		DownDelay:  10 * time.Millisecond,
+		UpMbps:     8.0,
+		RateMode:   RateModePolicer,
+		BurstBytes: 5000,
+		Seed:       42,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer emu.Close()
+
+	cli, err := net.DialUDP("udp", nil, emu.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// Send 15 x 972B packets immediately; policer should drop the excess while
+	// admitting ~5 immediately with ~20ms RTT (no shaper queue inflation).
+	payload := make([]byte, 972)
+	for i := 0; i < 15; i++ {
+		if _, err := cli.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deadline := time.Now().Add(time.Second)
+	var st Stats
+	for time.Now().Before(deadline) {
+		st = emu.Stats()
+		if st.Up.RxPkts == 15 && st.Up.TxPkts+st.Up.QueueDrop == 15 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if st.Up.QueueDrop < 5 || st.Up.TxPkts == 0 || st.Up.TxPkts > 8 {
+		t.Fatalf("unexpected policer stats: %+v", st.Up)
+	}
+
+	// Verify Stats.JSON output parses cleanly and matches counters.
+	raw := st.JSON("FINAL", true)
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		t.Fatalf("Stats.JSON produced invalid JSON: %v\n%s", err, raw)
+	}
+	if parsed["tag"] != "FINAL" {
+		t.Fatalf("json tag = %v, want FINAL", parsed["tag"])
+	}
+	up := parsed["up"].(map[string]any)
+	if uint64(up["rx_pkts"].(float64)) != st.Up.RxPkts || uint64(up["queue_drop"].(float64)) != st.Up.QueueDrop {
+		t.Fatalf("json up counters mismatch: %+v vs %+v", up, st.Up)
+	}
+	flows := parsed["per_flow"].([]any)
+	if len(flows) != 1 {
+		t.Fatalf("json per_flow len = %d, want 1", len(flows))
+	}
+
+	// Verify ParseStep supports rate-mode and burst-bytes.
+	step, err := ParseStep("5s:rate-mode=policer,burst-bytes=32768")
+	if err != nil {
+		t.Fatalf("ParseStep policer failed: %v", err)
+	}
+	if step.RateMode == nil || *step.RateMode != RateModePolicer || step.BurstBytes == nil || *step.BurstBytes != 32768 {
+		t.Fatalf("unexpected parsed policer step: %+v", step)
+	}
+	if _, err := ParseStep("5s:rate-mode=bogus"); err == nil {
+		t.Fatal("expected error for invalid rate-mode")
 	}
 }

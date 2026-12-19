@@ -9,10 +9,10 @@ Useful when you want repeatable A/B benchmarks for UDP/QUIC transports on localh
 - Asymmetric uplink/downlink base delay and uniform `±jitter`
 - Per-flow RTT skew (`-path-skew`, e.g. multi-path tests with different latencies per client port)
 - Fixed-seed Gilbert-Elliott 2-state Markov burst loss (`-loss-corr=0` reduces to exact i.i.d. loss)
-- Optional per-direction wire-rate cap (`-up-mbps` / `-down-mbps`) with a bounded tail-drop queue (`-queue-ms`); by default rate shaping runs before transit loss (modeling an egress policer; pass `-drop-first` for a downstream bottleneck after a lossy hop)
+- Optional per-direction wire-rate cap (`-up-mbps` / `-down-mbps`) in either `shaper` mode (bounded FIFO tail-drop queue with `-queue-ms`, default) or queue-less token-bucket `policer` mode (`-rate-mode policer -burst-bytes`); by default rate limiting runs before transit loss (modeling an egress policer; pass `-drop-first` for a downstream bottleneck after a lossy hop)
 - Multi-route shared bottleneck (`-route listen=target`) so independent servers or transports compete in the same FIFO bottleneck queue, with per-flow counters
 - Timed mid-run path changes (`-step`) and live programmatic updates (`Emulator.Apply`) for RTT steps, loss spikes, and bandwidth shifts
-- Exact global and per-flow packet, loss-drop, queue-drop, and wire-rate counters on `SIGUSR1` (Unix), `-stats-interval`, or exit
+- Exact global and per-flow packet, loss-drop, queue-drop, and wire-rate counters on `SIGUSR1` (Unix), `-stats-interval`, or exit, as human-readable text or single-line NDJSON (`-json`)
 
 ## Install
 
@@ -72,7 +72,20 @@ netem-udp \
   -seed 42
 ```
 
-Send `SIGUSR1` (on Unix) for a live snapshot, or pass `-stats-interval 5s` for periodic printing (add `-flow-stats` for per-flow lines on single-route runs):
+Queue-less ISP token-bucket policer (80 Mbps cap, 256 KiB burst, zero added queueing delay) with NDJSON stats output:
+
+```sh
+netem-udp \
+  -listen 127.0.0.1:14433 \
+  -target 127.0.0.1:4433 \
+  -up-delay 55ms -down-delay 55ms \
+  -down-mbps 80 -rate-mode policer -burst-bytes 262144 \
+  -down-loss 0.10 \
+  -stats-interval 5s -json \
+  -seed 42
+```
+
+Send `SIGUSR1` (on Unix) for a live snapshot, or pass `-stats-interval 5s` for periodic printing (add `-flow-stats` for per-flow lines on single-route runs, or `-json` for single-line NDJSON):
 
 ```text
 [NETEM FINAL] elapsed=15.01s flows=2 | UP rx=18240 tx=17319 lossDrop=921 qDrop=0 (5.05%) wire=1.42Mbps | DN rx=94112 tx=79921 lossDrop=14191 qDrop=0 (15.08%) wire=67.84Mbps
@@ -133,12 +146,15 @@ defer emu.Close()
 | `-up-loss` / `-down-loss` | `0` | Loss probability in `[0, 1)` |
 | `-loss-corr` | `0` | Gilbert-Elliott burst correlation in `[0, 0.99]` |
 | `-up-mbps` / `-down-mbps` | `0` | Wire rate cap in Mbps (`0` = unlimited) |
-| `-queue-ms` | `80` | Tail-drop queue horizon when rate cap is enabled |
+| `-queue-ms` | `80` | Tail-drop queue horizon in `shaper` mode, or default burst horizon in `policer` mode |
+| `-rate-mode` | `shaper` | Rate limiting mode: `shaper` (FIFO tail-drop queue) or `policer` (queue-less token bucket) |
+| `-burst-bytes` | `0` | Token-bucket burst size in bytes for `-rate-mode policer` (`0` = `rate * queue-ms`, min 4 KiB) |
 | `-drop-first` | `false` | Apply loss before rate cap (downstream bottleneck); default caps rate before transit loss |
-| `-step` | *(none)* | Repeatable `<dur>:<key>=<val>[,...]` timed mid-run path step |
+| `-step` | *(none)* | Repeatable `<dur>:<key>=<val>[,...]` timed mid-run path step (supports `rate-mode`, `burst-bytes`) |
 | `-idle` | `2m` | Evict idle flows after this duration (`<=0` disables) |
 | `-stats-interval` | `0` | Periodic stats interval (`0` = signal/exit only) |
 | `-flow-stats` | `false` | Print per-flow counters on snapshots/exit (always enabled with >1 `-route`) |
+| `-json` | `false` | Emit stats snapshots as single-line JSON (NDJSON) instead of text |
 | `-seed` | `42` | Deterministic PRNG seed |
 
 ## License

@@ -37,11 +37,14 @@ func main() {
 		lossCorr      = flag.Float64("loss-corr", 0, "Gilbert-Elliott burst correlation [0..0.99] (0 = i.i.d.)")
 		upMbps        = flag.Float64("up-mbps", 0, "uplink wire rate cap in Mbps (0 = unlimited)")
 		dnMbps        = flag.Float64("down-mbps", 0, "downlink wire rate cap in Mbps (0 = unlimited)")
-		queueMs       = flag.Int("queue-ms", 80, "tail-drop queue depth in ms when a rate cap is set (<=0 defaults to 80ms)")
+		queueMs       = flag.Int("queue-ms", 80, "tail-drop queue depth in ms in shaper mode, or default burst horizon in policer mode (<=0 defaults to 80ms)")
+		rateMode      = flag.String("rate-mode", "shaper", "rate limiting mode: shaper (FIFO tail-drop queue) or policer (queue-less token bucket)")
+		burstBytes    = flag.Int("burst-bytes", 0, "token-bucket burst size in bytes for -rate-mode policer (0 = derive from rate * queue-ms)")
 		dropFirst     = flag.Bool("drop-first", false, "apply loss before rate cap (downstream bottleneck); default caps rate before transit loss")
 		idle          = flag.Duration("idle", 2*time.Minute, "evict idle flows after this duration (<=0 disables eviction)")
 		statsInterval = flag.Duration("stats-interval", 0, "periodic stats print interval (0 = only on signal/exit)")
 		flowStats     = flag.Bool("flow-stats", false, "also print per-flow counters on stats snapshots and exit")
+		jsonStats     = flag.Bool("json", false, "emit stats snapshots as single-line JSON (NDJSON) instead of text")
 		seed          = flag.Int64("seed", 42, "deterministic PRNG seed")
 	)
 	var routeFlags, stepFlags stringList
@@ -87,6 +90,8 @@ func main() {
 		UpMbps:     *upMbps,
 		DownMbps:   *dnMbps,
 		QueueDepth: time.Duration(*queueMs) * time.Millisecond,
+		RateMode:   netem.RateMode(*rateMode),
+		BurstBytes: *burstBytes,
 		DropFirst:  *dropFirst,
 		Schedule:   schedule,
 		OnStep: func(idx int, st netem.PathStep) {
@@ -123,6 +128,10 @@ func main() {
 	showFlows := *flowStats || len(routes) > 1
 	printStats := func(tag string) {
 		st := emu.Stats()
+		if *jsonStats {
+			fmt.Println(st.JSON(tag, showFlows))
+			return
+		}
 		fmt.Println(st.Format(tag))
 		if showFlows {
 			if fl := st.FormatFlows(tag); fl != "" {

@@ -46,6 +46,8 @@ type PathStep struct {
 	UpMbps     *float64
 	DownMbps   *float64
 	QueueDepth *time.Duration
+	RateMode   *RateMode
+	BurstBytes *int
 	DropFirst  *bool
 }
 
@@ -84,6 +86,14 @@ func (s PathStep) Validate() error {
 	if s.QueueDepth != nil && (*s.QueueDepth <= 0 || *s.QueueDepth > maxDurationArg) {
 		return fmt.Errorf("netem: step QueueDepth must be > 0, got %v", *s.QueueDepth)
 	}
+	if s.RateMode != nil {
+		if _, err := normalizeRateMode(*s.RateMode); err != nil {
+			return err
+		}
+	}
+	if s.BurstBytes != nil && *s.BurstBytes < 0 {
+		return fmt.Errorf("netem: step BurstBytes must be >= 0, got %d", *s.BurstBytes)
+	}
 	return nil
 }
 
@@ -119,6 +129,12 @@ func (s PathStep) String() string {
 	}
 	if s.QueueDepth != nil {
 		parts = append(parts, fmt.Sprintf("queue-ms=%d", s.QueueDepth.Milliseconds()))
+	}
+	if s.RateMode != nil {
+		parts = append(parts, fmt.Sprintf("rate-mode=%s", *s.RateMode))
+	}
+	if s.BurstBytes != nil {
+		parts = append(parts, fmt.Sprintf("burst-bytes=%d", *s.BurstBytes))
 	}
 	if s.DropFirst != nil {
 		parts = append(parts, fmt.Sprintf("drop-first=%v", *s.DropFirst))
@@ -218,6 +234,18 @@ func ParseStep(spec string) (PathStep, error) {
 			}
 			d := time.Duration(ms) * time.Millisecond
 			step.QueueDepth = &d
+		case "rate-mode":
+			m, err := normalizeRateMode(RateMode(v))
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			step.RateMode = &m
+		case "burst-bytes":
+			b, err := strconv.Atoi(v)
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			step.BurstBytes = &b
 		case "drop-first":
 			b, err := strconv.ParseBool(v)
 			if err != nil {

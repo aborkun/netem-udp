@@ -15,7 +15,7 @@
 package netem
 
 import (
-	"container/heap"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -31,12 +31,36 @@ import (
 
 const (
 	defaultBufSize     = 65535
+	smallBufSize       = 2048
 	defaultPipeBuffer  = 16384
 	defaultQueueDepth  = 80 * time.Millisecond
 	defaultIdleTimeout = 2 * time.Minute
 	ipUDPOverheadBytes = 28 // IPv4 (20B) + UDP (8B) wire overhead estimate (IPv6+UDP is 48B)
 	maxDurationArg     = time.Duration(math.MaxInt64 / 2)
 )
+
+// RateMode selects how UpMbps / DownMbps enforce the wire-rate cap.
+type RateMode string
+
+const (
+	// RateModeShaper (default) models a FIFO tail-drop queue with serialization
+	// delay up to QueueDepth.
+	RateModeShaper RateMode = "shaper"
+	// RateModePolicer models a queue-less token-bucket policer that admits bursts
+	// up to BurstBytes with zero queueing delay and drops packets when tokens run dry.
+	RateModePolicer RateMode = "policer"
+)
+
+func normalizeRateMode(m RateMode) (RateMode, error) {
+	switch strings.ToLower(strings.TrimSpace(string(m))) {
+	case "", string(RateModeShaper):
+		return RateModeShaper, nil
+	case string(RateModePolicer):
+		return RateModePolicer, nil
+	default:
+		return "", fmt.Errorf("netem: unknown RateMode %q (want shaper or policer)", m)
+	}
+}
 
 // Config controls an Emulator instance.
 type Config struct {
@@ -56,7 +80,9 @@ type Config struct {
 
 	UpMbps     float64       // uplink wire rate cap in Mbps (0 = unlimited)
 	DownMbps   float64       // downlink wire rate cap in Mbps (0 = unlimited)
-	QueueDepth time.Duration // tail-drop horizon when a rate cap is set (<=0 defaults to 80ms)
+	QueueDepth time.Duration // tail-drop horizon in shaper mode, or default policer burst horizon (<=0 defaults to 80ms)
+	RateMode   RateMode      // "shaper" (FIFO queue, default) or "policer" (queue-less token bucket)
+	BurstBytes int           // token-bucket burst size in bytes for policer mode (<=0 derives from rate * QueueDepth, min 4 KiB)
 	DropFirst  bool          // apply Markov loss before rate cap (downstream bottleneck); default caps rate first (egress policer)
 
 	Schedule []PathStep          // optional timed mid-run path changes (sorted by At)
@@ -114,6 +140,12 @@ func (c Config) Validate() error {
 	if c.QueueDepth < 0 || c.QueueDepth > maxDurationArg {
 		return errors.New("netem: QueueDepth out of range")
 	}
+	if _, err := normalizeRateMode(c.RateMode); err != nil {
+		return err
+	}
+	if c.BurstBytes < 0 {
+		return errors.New("netem: BurstBytes must be >= 0")
+	}
 	for i, step := range c.Schedule {
 		if err := step.Validate(); err != nil {
 			return fmt.Errorf("netem: schedule[%d]: %w", i, err)
@@ -153,12 +185,12 @@ func ParseSkewList(s string) ([]time.Duration, error) {
 
 // DirStats holds counters for one direction (uplink or downlink).
 type DirStats struct {
-	RxPkts    uint64
-	TxPkts    uint64
-	LossDrop  uint64
-	QueueDrop uint64
-	RxBytes   uint64
-	TxBytes   uint64
+	RxPkts    uint64 `json:"rx_pkts"`
+	TxPkts    uint64 `json:"tx_pkts"`
+	LossDrop  uint64 `json:"loss_drop"`
+	QueueDrop uint64 `json:"queue_drop"`
+	RxBytes   uint64 `json:"rx_bytes"`
+	TxBytes   uint64 `json:"tx_bytes"`
 }
 
 // LossPercent returns the total dropped percentage (Markov loss + queue drop).
@@ -171,12 +203,12 @@ func (d DirStats) LossPercent() float64 {
 
 // FlowStats holds counters for one active client flow.
 type FlowStats struct {
-	Index  uint64
-	Route  int
-	Client string
-	Target string
-	Up     DirStats
-	Down   DirStats
+	Index  uint64   `json:"index"`
+	Route  int      `json:"route"`
+	Client string   `json:"client"`
+	Target string   `json:"target"`
+	Up     DirStats `json:"up"`
+	Down   DirStats `json:"down"`
 }
 
 // Stats is a point-in-time snapshot across both directions.
@@ -186,6 +218,70 @@ type Stats struct {
 	Up      DirStats
 	Down    DirStats
 	PerFlow []FlowStats
+}
+
+type jsonDirStats struct {
+	DirStats
+	LossPct  float64 `json:"loss_pct"`
+	WireMbps float64 `json:"wire_mbps"`
+	TxMbps   float64 `json:"tx_mbps"`
+}
+
+type jsonFlowStats struct {
+	Index  uint64       `json:"index"`
+	Route  int          `json:"route"`
+	Client string       `json:"client"`
+	Target string       `json:"target"`
+	Up     jsonDirStats `json:"up"`
+	Down   jsonDirStats `json:"down"`
+}
+
+type jsonSnapshot struct {
+	Tag      string          `json:"tag"`
+	ElapsedS float64         `json:"elapsed_s"`
+	Flows    uint64          `json:"flows"`
+	Up       jsonDirStats    `json:"up"`
+	Down     jsonDirStats    `json:"down"`
+	PerFlow  []jsonFlowStats `json:"per_flow,omitempty"`
+}
+
+// JSON renders a single-line JSON object suitable for automated benchmark
+// scripts and NDJSON log pipelines. Set includeFlows to include per-flow stats.
+func (s Stats) JSON(tag string, includeFlows bool) string {
+	el := s.Elapsed.Seconds()
+	if el <= 0 {
+		el = 1e-9
+	}
+	toDir := func(d DirStats) jsonDirStats {
+		return jsonDirStats{
+			DirStats: d,
+			LossPct:  d.LossPercent(),
+			WireMbps: float64(d.RxBytes) * 8 / (el * 1e6),
+			TxMbps:   float64(d.TxBytes) * 8 / (el * 1e6),
+		}
+	}
+	snap := jsonSnapshot{
+		Tag:      tag,
+		ElapsedS: s.Elapsed.Seconds(),
+		Flows:    s.Flows,
+		Up:       toDir(s.Up),
+		Down:     toDir(s.Down),
+	}
+	if includeFlows && len(s.PerFlow) > 0 {
+		snap.PerFlow = make([]jsonFlowStats, len(s.PerFlow))
+		for i, fl := range s.PerFlow {
+			snap.PerFlow[i] = jsonFlowStats{
+				Index:  fl.Index,
+				Route:  fl.Route,
+				Client: fl.Client,
+				Target: fl.Target,
+				Up:     toDir(fl.Up),
+				Down:   toDir(fl.Down),
+			}
+		}
+	}
+	b, _ := json.Marshal(snap)
+	return string(b)
 }
 
 // Format renders a compact single-line summary suitable for logs and scripts.
@@ -248,6 +344,7 @@ type schedPkt struct {
 	due       time.Time
 	seq       uint64
 	bp        *[]byte
+	pool      *sync.Pool // pool that owns bp (smallPool or largePool)
 	n         int
 	dst       *net.UDPAddr // non-nil when sending via shared front socket (server->client)
 	conn      *net.UDPConn
@@ -255,24 +352,56 @@ type schedPkt struct {
 	flowStats *atomicDirStats
 }
 
+// pktHeap is a typed binary min-heap ordered by (due, seq). Avoiding
+// container/heap eliminates per-packet interface boxing allocations.
 type pktHeap []schedPkt
 
-func (h pktHeap) Len() int { return len(h) }
-func (h pktHeap) Less(i, j int) bool {
+func (h pktHeap) less(i, j int) bool {
 	if !h[i].due.Equal(h[j].due) {
 		return h[i].due.Before(h[j].due)
 	}
 	return h[i].seq < h[j].seq
 }
-func (h pktHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *pktHeap) Push(x any)   { *h = append(*h, x.(schedPkt)) }
-func (h *pktHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	old[n-1] = schedPkt{}
-	*h = old[:n-1]
-	return item
+
+func (h *pktHeap) push(pkt schedPkt) {
+	s := append(*h, pkt)
+	i := len(s) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !s.less(i, parent) {
+			break
+		}
+		s[i], s[parent] = s[parent], s[i]
+		i = parent
+	}
+	*h = s
+}
+
+func (h *pktHeap) pop() schedPkt {
+	s := *h
+	n := len(s) - 1
+	top := s[0]
+	s[0] = s[n]
+	s[n] = schedPkt{}
+	s = s[:n]
+	i := 0
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && s.less(right, left) {
+			smallest = right
+		}
+		if !s.less(smallest, i) {
+			break
+		}
+		s[i], s[smallest] = s[smallest], s[i]
+		i = smallest
+	}
+	*h = s
+	return top
 }
 
 // markovLoss implements a stationary 2-state Gilbert-Elliott loss model:
@@ -343,38 +472,95 @@ type rateLimiter struct {
 	active   atomic.Bool
 	mu       sync.Mutex
 	bps      float64       // bytes per second (0 = unlimited)
-	maxQueue time.Duration // tail-drop horizon
-	nextTx   time.Time
+	maxQueue time.Duration // tail-drop horizon (shaper) or default burst horizon (policer)
+	policer  bool          // true = queue-less token bucket; false = FIFO shaper
+	burst    float64       // token-bucket capacity in bytes (policer mode)
+	tokens   float64       // available tokens in bytes (policer mode)
+	lastRef  time.Time     // last token refill timestamp (policer mode)
+	nextTx   time.Time     // next serialization departure time (shaper mode)
 }
 
 func newRateLimiter(mbps float64, maxQueue time.Duration) *rateLimiter {
 	rl := &rateLimiter{}
-	rl.configure(mbps, maxQueue)
+	rl.configureMode(mbps, maxQueue, RateModeShaper, 0)
+	return rl
+}
+
+func newRateLimiterWithMode(mbps float64, maxQueue time.Duration, mode RateMode, burstBytes int) *rateLimiter {
+	rl := &rateLimiter{}
+	rl.configureMode(mbps, maxQueue, mode, burstBytes)
 	return rl
 }
 
 func (r *rateLimiter) configure(mbps float64, maxQueue time.Duration) {
+	r.configureMode(mbps, maxQueue, RateModeShaper, 0)
+}
+
+func (r *rateLimiter) configureMode(mbps float64, maxQueue time.Duration, mode RateMode, burstBytes int) {
 	r.mu.Lock()
+	r.policer = mode == RateModePolicer
 	if mbps <= 0 {
 		r.bps = 0
 		r.maxQueue = maxQueue
+		r.burst = 0
+		r.tokens = 0
+		r.lastRef = time.Time{}
 		r.nextTx = time.Time{}
 		r.active.Store(false)
 	} else {
 		r.bps = mbps * 1e6 / 8.0
 		r.maxQueue = maxQueue
+		if r.policer {
+			b := float64(burstBytes)
+			if b <= 0 {
+				b = r.bps * maxQueue.Seconds()
+				if b < 4096 {
+					b = 4096
+				}
+			}
+			r.burst = b
+			if r.lastRef.IsZero() || r.tokens > b {
+				r.tokens = b
+			}
+		} else {
+			r.burst = 0
+			r.tokens = 0
+			r.lastRef = time.Time{}
+		}
 		r.active.Store(true)
 	}
 	r.mu.Unlock()
 }
 
-// admit returns (txTime, ok). Returns ok=false on tail-drop queue overflow.
+// admit returns (txTime, ok). Returns ok=false on tail-drop queue overflow
+// (shaper mode) or token exhaustion (policer mode). In policer mode, admitted
+// packets always depart at now with zero added queueing delay.
 func (r *rateLimiter) admit(now time.Time, wireBytes int) (time.Time, bool) {
 	if r == nil || !r.active.Load() {
 		return now, true
 	}
 	r.mu.Lock()
 	if r.bps <= 0 {
+		r.mu.Unlock()
+		return now, true
+	}
+	if r.policer {
+		if r.lastRef.IsZero() {
+			r.lastRef = now
+			r.tokens = r.burst
+		} else if dt := now.Sub(r.lastRef); dt > 0 {
+			r.tokens += r.bps * dt.Seconds()
+			if r.tokens > r.burst {
+				r.tokens = r.burst
+			}
+			r.lastRef = now
+		}
+		need := float64(wireBytes + ipUDPOverheadBytes)
+		if r.tokens < need {
+			r.mu.Unlock()
+			return time.Time{}, false
+		}
+		r.tokens -= need
 		r.mu.Unlock()
 		return now, true
 	}
@@ -439,19 +625,28 @@ func (p *pipe) enqueue(pkt schedPkt) bool {
 	}
 }
 
+func releasePkt(pkt schedPkt, fallback *sync.Pool) {
+	if pkt.bp == nil {
+		return
+	}
+	if pkt.pool != nil {
+		pkt.pool.Put(pkt.bp)
+	} else if fallback != nil {
+		fallback.Put(pkt.bp)
+	}
+}
+
 func (p *pipe) run() {
 	defer p.wg.Done()
 	var h pktHeap
-	heap.Init(&h)
 	defer func() {
-		for h.Len() > 0 {
-			pkt := heap.Pop(&h).(schedPkt)
-			p.pool.Put(pkt.bp)
+		for len(h) > 0 {
+			releasePkt(h.pop(), p.pool)
 		}
 		for {
 			select {
 			case pkt := <-p.ch:
-				p.pool.Put(pkt.bp)
+				releasePkt(pkt, p.pool)
 			default:
 				return
 			}
@@ -471,7 +666,7 @@ func (p *pipe) run() {
 		for {
 			select {
 			case pkt := <-p.ch:
-				heap.Push(&h, pkt)
+				h.push(pkt)
 			case <-p.closed:
 				return false
 			default:
@@ -481,10 +676,10 @@ func (p *pipe) run() {
 	}
 
 	for {
-		if h.Len() == 0 {
+		if len(h) == 0 {
 			select {
 			case pkt := <-p.ch:
-				heap.Push(&h, pkt)
+				h.push(pkt)
 			case <-p.closed:
 				return
 			}
@@ -494,8 +689,8 @@ func (p *pipe) run() {
 		}
 
 		now := time.Now()
-		for h.Len() > 0 && !h[0].due.After(now) {
-			pkt := heap.Pop(&h).(schedPkt)
+		for len(h) > 0 && !h[0].due.After(now) {
+			pkt := h.pop()
 			var werr error
 			if pkt.dst != nil {
 				_, werr = pkt.conn.WriteToUDP((*pkt.bp)[:pkt.n], pkt.dst)
@@ -512,12 +707,12 @@ func (p *pipe) run() {
 					pkt.flowStats.txBytes.Add(uint64(pkt.n))
 				}
 			}
-			p.pool.Put(pkt.bp)
-			if h.Len() > 0 && h[0].due.After(now) {
+			releasePkt(pkt, p.pool)
+			if len(h) > 0 && h[0].due.After(now) {
 				now = time.Now()
 			}
 		}
-		if h.Len() == 0 {
+		if len(h) == 0 {
 			continue
 		}
 
@@ -532,7 +727,7 @@ func (p *pipe) run() {
 					default:
 					}
 				}
-				heap.Push(&h, pkt)
+				h.push(pkt)
 				if !drainIncoming() {
 					return
 				}
@@ -564,6 +759,8 @@ type linkParams struct {
 	upMbps     float64
 	downMbps   float64
 	queueDepth time.Duration
+	rateMode   RateMode
+	burstBytes int
 	dropFirst  bool
 }
 
@@ -604,7 +801,8 @@ type Emulator struct {
 	upStats   atomicDirStats
 	dnStats   atomicDirStats
 	startTime time.Time
-	pool      sync.Pool
+	pool      sync.Pool // large datagram pool (cfg.BufSize)
+	smallPool sync.Pool // MTU-sized datagram pool (2048 B, 32x smaller memory footprint)
 
 	stepMu sync.Mutex
 	params atomic.Pointer[linkParams]
@@ -682,13 +880,14 @@ func Start(cfg Config) (*Emulator, error) {
 		})
 	}
 
+	rateMode, _ := normalizeRateMode(cfg.RateMode)
 	bufSize := cfg.BufSize
 	e := &Emulator{
 		cfg:       cfg,
 		skews:     skews,
 		routes:    routes,
-		upRL:      newRateLimiter(cfg.UpMbps, cfg.QueueDepth),
-		dnRL:      newRateLimiter(cfg.DownMbps, cfg.QueueDepth),
+		upRL:      newRateLimiterWithMode(cfg.UpMbps, cfg.QueueDepth, rateMode, cfg.BurstBytes),
+		dnRL:      newRateLimiterWithMode(cfg.DownMbps, cfg.QueueDepth, rateMode, cfg.BurstBytes),
 		startTime: time.Now(),
 		flows:     make(map[string]*flow),
 		done:      make(chan struct{}),
@@ -704,11 +903,19 @@ func Start(cfg Config) (*Emulator, error) {
 		upMbps:     cfg.UpMbps,
 		downMbps:   cfg.DownMbps,
 		queueDepth: cfg.QueueDepth,
+		rateMode:   rateMode,
+		burstBytes: cfg.BurstBytes,
 		dropFirst:  cfg.DropFirst,
 	})
 	e.pool = sync.Pool{
 		New: func() any {
 			b := make([]byte, bufSize)
+			return &b
+		},
+	}
+	e.smallPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, smallBufSize)
 			return &b
 		},
 	}
@@ -814,12 +1021,22 @@ func (e *Emulator) applyValidated(step PathStep) {
 		cur.queueDepth = *step.QueueDepth
 		rlChanged = true
 	}
+	if step.RateMode != nil {
+		if m, err := normalizeRateMode(*step.RateMode); err == nil {
+			cur.rateMode = m
+			rlChanged = true
+		}
+	}
+	if step.BurstBytes != nil {
+		cur.burstBytes = *step.BurstBytes
+		rlChanged = true
+	}
 	if step.DropFirst != nil {
 		cur.dropFirst = *step.DropFirst
 	}
 	if rlChanged {
-		e.upRL.configure(cur.upMbps, cur.queueDepth)
-		e.dnRL.configure(cur.downMbps, cur.queueDepth)
+		e.upRL.configureMode(cur.upMbps, cur.queueDepth, cur.rateMode, cur.burstBytes)
+		e.dnRL.configureMode(cur.downMbps, cur.queueDepth, cur.rateMode, cur.burstBytes)
 	}
 	next := cur
 	e.params.Store(&next)
@@ -1017,6 +1234,16 @@ func admitAndDrop(now time.Time, n int, dropFirst bool, rl *rateLimiter, ml *mar
 	return txBase, true
 }
 
+func (e *Emulator) copyPooled(data []byte) (*[]byte, *sync.Pool) {
+	p := &e.pool
+	if len(data) <= smallBufSize {
+		p = &e.smallPool
+	}
+	bp := p.Get().(*[]byte)
+	copy(*bp, data)
+	return bp, p
+}
+
 func (e *Emulator) backLoop(fl *flow) {
 	defer e.wg.Done()
 	defer func() {
@@ -1029,11 +1256,10 @@ func (e *Emulator) backLoop(fl *flow) {
 		fl.dnPipe.close()
 		_ = fl.backConn.Close()
 	}()
+	readBuf := make([]byte, e.cfg.BufSize)
 	for {
-		bp := e.pool.Get().(*[]byte)
-		n, err := fl.backConn.Read(*bp)
+		n, err := fl.backConn.Read(readBuf)
 		if err != nil {
-			e.pool.Put(bp)
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
@@ -1059,17 +1285,17 @@ func (e *Emulator) backLoop(fl *flow) {
 		fl.dnLoss.sync(lp.downLoss, lp.lossCorr)
 		txBase, ok := admitAndDrop(now, n, lp.dropFirst, e.dnRL, fl.dnLoss, &e.dnStats, &fl.dnStats)
 		if !ok {
-			e.pool.Put(bp)
 			continue
 		}
 		due := txBase.Add(lp.downDelay + fl.skew + jitterOf(fl.dnRng, lp.downJitter))
 		if due.Before(now) {
 			due = now
 		}
-		if !fl.dnPipe.enqueue(schedPkt{due: due, bp: bp, n: n, dst: fl.cliAddr, conn: fl.front, stats: &e.dnStats, flowStats: &fl.dnStats}) {
+		bp, pool := e.copyPooled(readBuf[:n])
+		if !fl.dnPipe.enqueue(schedPkt{due: due, bp: bp, pool: pool, n: n, dst: fl.cliAddr, conn: fl.front, stats: &e.dnStats, flowStats: &fl.dnStats}) {
 			e.dnStats.queueDrop.Add(1)
 			fl.dnStats.queueDrop.Add(1)
-			e.pool.Put(bp)
+			pool.Put(bp)
 			continue
 		}
 	}
@@ -1077,11 +1303,10 @@ func (e *Emulator) backLoop(fl *flow) {
 
 func (e *Emulator) frontLoop(rb *routeBinding) {
 	defer e.wg.Done()
+	readBuf := make([]byte, e.cfg.BufSize)
 	for {
-		bp := e.pool.Get().(*[]byte)
-		n, cliAddr, err := rb.front.ReadFromUDP(*bp)
+		n, cliAddr, err := rb.front.ReadFromUDP(readBuf)
 		if err != nil {
-			e.pool.Put(bp)
 			select {
 			case <-e.done:
 				return
@@ -1091,7 +1316,6 @@ func (e *Emulator) frontLoop(rb *routeBinding) {
 		}
 		f, err := e.getFlow(rb, cliAddr)
 		if err != nil {
-			e.pool.Put(bp)
 			select {
 			case <-e.done:
 				return
@@ -1110,17 +1334,17 @@ func (e *Emulator) frontLoop(rb *routeBinding) {
 		f.upLoss.sync(lp.upLoss, lp.lossCorr)
 		txBase, ok := admitAndDrop(now, n, lp.dropFirst, e.upRL, f.upLoss, &e.upStats, &f.upStats)
 		if !ok {
-			e.pool.Put(bp)
 			continue
 		}
 		due := txBase.Add(lp.upDelay + f.skew + jitterOf(f.upRng, lp.upJitter))
 		if due.Before(now) {
 			due = now
 		}
-		if !f.upPipe.enqueue(schedPkt{due: due, bp: bp, n: n, conn: f.backConn, stats: &e.upStats, flowStats: &f.upStats}) {
+		bp, pool := e.copyPooled(readBuf[:n])
+		if !f.upPipe.enqueue(schedPkt{due: due, bp: bp, pool: pool, n: n, conn: f.backConn, stats: &e.upStats, flowStats: &f.upStats}) {
 			e.upStats.queueDrop.Add(1)
 			f.upStats.queueDrop.Add(1)
-			e.pool.Put(bp)
+			pool.Put(bp)
 			continue
 		}
 	}
