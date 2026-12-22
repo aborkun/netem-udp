@@ -32,23 +32,35 @@ func ParseRoute(spec string) (Route, error) {
 }
 
 // PathStep describes a mid-run change to link parameters scheduled at At after
-// Start (or applied immediately via Emulator.Apply). Nil pointer fields leave
-// the current parameter unchanged.
+// Start (or applied immediately via Emulator.Apply / SimLink.Apply). Nil
+// pointer fields leave the current parameter unchanged.
+//
+// Loss values are in [0, 1], where 1.0 produces a deterministic 100% blackout.
+// Symmetric fields (LossCorr, QueueDepth, RateMode, BurstBytes) apply to both
+// directions unless overridden by the corresponding Up* / Down* field.
 type PathStep struct {
-	At         time.Duration
-	UpDelay    *time.Duration
-	DownDelay  *time.Duration
-	UpJitter   *time.Duration
-	DownJitter *time.Duration
-	UpLoss     *float64
-	DownLoss   *float64
-	LossCorr   *float64
-	UpMbps     *float64
-	DownMbps   *float64
-	QueueDepth *time.Duration
-	RateMode   *RateMode
-	BurstBytes *int
-	DropFirst  *bool
+	At             time.Duration
+	UpDelay        *time.Duration
+	DownDelay      *time.Duration
+	UpJitter       *time.Duration
+	DownJitter     *time.Duration
+	UpLoss         *float64
+	DownLoss       *float64
+	LossCorr       *float64
+	UpLossCorr     *float64
+	DownLossCorr   *float64
+	UpMbps         *float64
+	DownMbps       *float64
+	QueueDepth     *time.Duration
+	UpQueueDepth   *time.Duration
+	DownQueueDepth *time.Duration
+	RateMode       *RateMode
+	UpRateMode     *RateMode
+	DownRateMode   *RateMode
+	BurstBytes     *int
+	UpBurstBytes   *int
+	DownBurstBytes *int
+	DropFirst      *bool
 }
 
 // Validate checks bounds on all non-nil fields in PathStep.
@@ -68,14 +80,20 @@ func (s PathStep) Validate() error {
 	if s.DownJitter != nil && (*s.DownJitter < 0 || *s.DownJitter > maxDurationArg) {
 		return fmt.Errorf("netem: step DownJitter out of range: %v", *s.DownJitter)
 	}
-	if s.UpLoss != nil && (math.IsNaN(*s.UpLoss) || *s.UpLoss < 0 || *s.UpLoss >= 1) {
-		return fmt.Errorf("netem: step UpLoss must be in [0, 1), got %v", *s.UpLoss)
+	if s.UpLoss != nil && (math.IsNaN(*s.UpLoss) || *s.UpLoss < 0 || *s.UpLoss > 1) {
+		return fmt.Errorf("netem: step UpLoss must be in [0, 1], got %v", *s.UpLoss)
 	}
-	if s.DownLoss != nil && (math.IsNaN(*s.DownLoss) || *s.DownLoss < 0 || *s.DownLoss >= 1) {
-		return fmt.Errorf("netem: step DownLoss must be in [0, 1), got %v", *s.DownLoss)
+	if s.DownLoss != nil && (math.IsNaN(*s.DownLoss) || *s.DownLoss < 0 || *s.DownLoss > 1) {
+		return fmt.Errorf("netem: step DownLoss must be in [0, 1], got %v", *s.DownLoss)
 	}
 	if s.LossCorr != nil && (math.IsNaN(*s.LossCorr) || *s.LossCorr < 0 || *s.LossCorr > 0.99) {
 		return fmt.Errorf("netem: step LossCorr must be in [0, 0.99], got %v", *s.LossCorr)
+	}
+	if s.UpLossCorr != nil && (math.IsNaN(*s.UpLossCorr) || *s.UpLossCorr < 0 || *s.UpLossCorr > 0.99) {
+		return fmt.Errorf("netem: step UpLossCorr must be in [0, 0.99], got %v", *s.UpLossCorr)
+	}
+	if s.DownLossCorr != nil && (math.IsNaN(*s.DownLossCorr) || *s.DownLossCorr < 0 || *s.DownLossCorr > 0.99) {
+		return fmt.Errorf("netem: step DownLossCorr must be in [0, 0.99], got %v", *s.DownLossCorr)
 	}
 	if s.UpMbps != nil && (math.IsNaN(*s.UpMbps) || math.IsInf(*s.UpMbps, 0) || *s.UpMbps < 0) {
 		return fmt.Errorf("netem: step UpMbps must be finite and >= 0, got %v", *s.UpMbps)
@@ -86,13 +104,35 @@ func (s PathStep) Validate() error {
 	if s.QueueDepth != nil && (*s.QueueDepth <= 0 || *s.QueueDepth > maxDurationArg) {
 		return fmt.Errorf("netem: step QueueDepth must be > 0, got %v", *s.QueueDepth)
 	}
+	if s.UpQueueDepth != nil && (*s.UpQueueDepth <= 0 || *s.UpQueueDepth > maxDurationArg) {
+		return fmt.Errorf("netem: step UpQueueDepth must be > 0, got %v", *s.UpQueueDepth)
+	}
+	if s.DownQueueDepth != nil && (*s.DownQueueDepth <= 0 || *s.DownQueueDepth > maxDurationArg) {
+		return fmt.Errorf("netem: step DownQueueDepth must be > 0, got %v", *s.DownQueueDepth)
+	}
 	if s.RateMode != nil {
 		if _, err := normalizeRateMode(*s.RateMode); err != nil {
 			return err
 		}
 	}
+	if s.UpRateMode != nil {
+		if _, err := normalizeRateMode(*s.UpRateMode); err != nil {
+			return err
+		}
+	}
+	if s.DownRateMode != nil {
+		if _, err := normalizeRateMode(*s.DownRateMode); err != nil {
+			return err
+		}
+	}
 	if s.BurstBytes != nil && *s.BurstBytes < 0 {
 		return fmt.Errorf("netem: step BurstBytes must be >= 0, got %d", *s.BurstBytes)
+	}
+	if s.UpBurstBytes != nil && *s.UpBurstBytes < 0 {
+		return fmt.Errorf("netem: step UpBurstBytes must be >= 0, got %d", *s.UpBurstBytes)
+	}
+	if s.DownBurstBytes != nil && *s.DownBurstBytes < 0 {
+		return fmt.Errorf("netem: step DownBurstBytes must be >= 0, got %d", *s.DownBurstBytes)
 	}
 	return nil
 }
@@ -121,6 +161,12 @@ func (s PathStep) String() string {
 	if s.LossCorr != nil {
 		parts = append(parts, fmt.Sprintf("loss-corr=%.4g", *s.LossCorr))
 	}
+	if s.UpLossCorr != nil {
+		parts = append(parts, fmt.Sprintf("up-loss-corr=%.4g", *s.UpLossCorr))
+	}
+	if s.DownLossCorr != nil {
+		parts = append(parts, fmt.Sprintf("down-loss-corr=%.4g", *s.DownLossCorr))
+	}
 	if s.UpMbps != nil {
 		parts = append(parts, fmt.Sprintf("up-mbps=%.4g", *s.UpMbps))
 	}
@@ -130,11 +176,29 @@ func (s PathStep) String() string {
 	if s.QueueDepth != nil {
 		parts = append(parts, fmt.Sprintf("queue-ms=%d", s.QueueDepth.Milliseconds()))
 	}
+	if s.UpQueueDepth != nil {
+		parts = append(parts, fmt.Sprintf("up-queue-ms=%d", s.UpQueueDepth.Milliseconds()))
+	}
+	if s.DownQueueDepth != nil {
+		parts = append(parts, fmt.Sprintf("down-queue-ms=%d", s.DownQueueDepth.Milliseconds()))
+	}
 	if s.RateMode != nil {
 		parts = append(parts, fmt.Sprintf("rate-mode=%s", *s.RateMode))
 	}
+	if s.UpRateMode != nil {
+		parts = append(parts, fmt.Sprintf("up-rate-mode=%s", *s.UpRateMode))
+	}
+	if s.DownRateMode != nil {
+		parts = append(parts, fmt.Sprintf("down-rate-mode=%s", *s.DownRateMode))
+	}
 	if s.BurstBytes != nil {
 		parts = append(parts, fmt.Sprintf("burst-bytes=%d", *s.BurstBytes))
+	}
+	if s.UpBurstBytes != nil {
+		parts = append(parts, fmt.Sprintf("up-burst-bytes=%d", *s.UpBurstBytes))
+	}
+	if s.DownBurstBytes != nil {
+		parts = append(parts, fmt.Sprintf("down-burst-bytes=%d", *s.DownBurstBytes))
 	}
 	if s.DropFirst != nil {
 		parts = append(parts, fmt.Sprintf("drop-first=%v", *s.DropFirst))
@@ -142,13 +206,18 @@ func (s PathStep) String() string {
 	return fmt.Sprintf("at=%v %s", s.At, strings.Join(parts, ","))
 }
 
-// ParseStep parses a timed path-change specification of the form:
+// ParseStep parses a single timed path-change specification of the form:
 //
 //	<duration>:<key>=<val>[,<key>=<val>...]
 //
-// Supported keys match the CLI flags: up-delay, down-delay, up-jitter,
-// down-jitter, up-loss, down-loss, loss-corr, up-mbps, down-mbps, queue-ms,
-// and drop-first.
+// Supported symmetric keys (applied to both directions, overridable by later
+// directional keys in the same step): delay, jitter, loss, loss-corr, mbps
+// (or rate), queue-ms, rate-mode, burst-bytes, and drop-first.
+//
+// Supported directional keys: up-delay, down-delay, up-jitter, down-jitter,
+// up-loss, down-loss, up-loss-corr, down-loss-corr, up-mbps (or up-rate),
+// down-mbps (or down-rate), up-queue-ms, down-queue-ms, up-rate-mode,
+// down-rate-mode, up-burst-bytes, down-burst-bytes.
 func ParseStep(spec string) (PathStep, error) {
 	atStr, kvs, ok := strings.Cut(spec, ":")
 	if !ok {
@@ -173,6 +242,14 @@ func ParseStep(spec string) (PathStep, error) {
 		k = strings.TrimSpace(k)
 		v = strings.TrimSpace(v)
 		switch k {
+		case "delay":
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			u, dn := d, d
+			step.UpDelay = &u
+			step.DownDelay = &dn
 		case "up-delay":
 			d, err := time.ParseDuration(v)
 			if err != nil {
@@ -185,6 +262,14 @@ func ParseStep(spec string) (PathStep, error) {
 				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
 			}
 			step.DownDelay = &d
+		case "jitter":
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			u, dn := d, d
+			step.UpJitter = &u
+			step.DownJitter = &dn
 		case "up-jitter":
 			d, err := time.ParseDuration(v)
 			if err != nil {
@@ -197,6 +282,14 @@ func ParseStep(spec string) (PathStep, error) {
 				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
 			}
 			step.DownJitter = &d
+		case "loss":
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			u, dn := f, f
+			step.UpLoss = &u
+			step.DownLoss = &dn
 		case "up-loss":
 			f, err := strconv.ParseFloat(v, 64)
 			if err != nil {
@@ -215,13 +308,33 @@ func ParseStep(spec string) (PathStep, error) {
 				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
 			}
 			step.LossCorr = &f
-		case "up-mbps":
+		case "up-loss-corr":
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			step.UpLossCorr = &f
+		case "down-loss-corr":
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			step.DownLossCorr = &f
+		case "mbps", "rate":
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			u, dn := f, f
+			step.UpMbps = &u
+			step.DownMbps = &dn
+		case "up-mbps", "up-rate":
 			f, err := strconv.ParseFloat(v, 64)
 			if err != nil {
 				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
 			}
 			step.UpMbps = &f
-		case "down-mbps":
+		case "down-mbps", "down-rate":
 			f, err := strconv.ParseFloat(v, 64)
 			if err != nil {
 				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
@@ -234,18 +347,56 @@ func ParseStep(spec string) (PathStep, error) {
 			}
 			d := time.Duration(ms) * time.Millisecond
 			step.QueueDepth = &d
+		case "up-queue-ms":
+			ms, err := strconv.Atoi(v)
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			d := time.Duration(ms) * time.Millisecond
+			step.UpQueueDepth = &d
+		case "down-queue-ms":
+			ms, err := strconv.Atoi(v)
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			d := time.Duration(ms) * time.Millisecond
+			step.DownQueueDepth = &d
 		case "rate-mode":
 			m, err := normalizeRateMode(RateMode(v))
 			if err != nil {
 				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
 			}
 			step.RateMode = &m
+		case "up-rate-mode":
+			m, err := normalizeRateMode(RateMode(v))
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			step.UpRateMode = &m
+		case "down-rate-mode":
+			m, err := normalizeRateMode(RateMode(v))
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			step.DownRateMode = &m
 		case "burst-bytes":
 			b, err := strconv.Atoi(v)
 			if err != nil {
 				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
 			}
 			step.BurstBytes = &b
+		case "up-burst-bytes":
+			b, err := strconv.Atoi(v)
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			step.UpBurstBytes = &b
+		case "down-burst-bytes":
+			b, err := strconv.Atoi(v)
+			if err != nil {
+				return PathStep{}, fmt.Errorf("invalid %s %q: %w", k, v, err)
+			}
+			step.DownBurstBytes = &b
 		case "drop-first":
 			b, err := strconv.ParseBool(v)
 			if err != nil {
@@ -264,4 +415,54 @@ func ParseStep(spec string) (PathStep, error) {
 		return PathStep{}, err
 	}
 	return step, nil
+}
+
+// ParseSteps parses one or more timed path-change specifications. Multiple
+// steps may be separated by ";" or by "," whenever the next token begins with
+// "<duration>:" (for example, "3s:loss=1,4s:loss=0" or "3s:loss=1;4s:loss=0").
+func ParseSteps(spec string) ([]PathStep, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil, errors.New("netem: empty step specification")
+	}
+	var chunks []string
+	for _, semi := range strings.Split(spec, ";") {
+		semi = strings.TrimSpace(semi)
+		if semi == "" {
+			continue
+		}
+		parts := strings.Split(semi, ",")
+		cur := parts[0]
+		for _, tok := range parts[1:] {
+			trimmed := strings.TrimSpace(tok)
+			if startsNewStep(trimmed) {
+				chunks = append(chunks, cur)
+				cur = trimmed
+			} else {
+				cur += "," + tok
+			}
+		}
+		chunks = append(chunks, cur)
+	}
+	if len(chunks) == 0 {
+		return nil, errors.New("netem: empty step specification")
+	}
+	out := make([]PathStep, 0, len(chunks))
+	for _, ch := range chunks {
+		st, err := ParseStep(ch)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+func startsNewStep(tok string) bool {
+	colon := strings.IndexByte(tok, ':')
+	if colon < 0 {
+		return false
+	}
+	eq := strings.IndexByte(tok, '=')
+	return eq < 0 || colon < eq
 }

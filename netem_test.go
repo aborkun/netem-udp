@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -71,7 +72,7 @@ func TestRateLimiterTailDropAndSerialization(t *testing.T) {
 	dropped := 0
 	var lastTx time.Time
 	for i := 0; i < 12; i++ {
-		tx, ok := rl.admit(t0, 972)
+		tx, _, ok := rl.admit(t0, 972)
 		if ok {
 			admitted++
 			lastTx = tx
@@ -88,18 +89,18 @@ func TestRateLimiterTailDropAndSerialization(t *testing.T) {
 	}
 
 	// After queue drains, admission resumes immediately.
-	tx, ok := rl.admit(t0.Add(20*time.Millisecond), 972)
-	if !ok || tx.Sub(t0.Add(20*time.Millisecond)) != time.Millisecond {
-		t.Fatalf("post-drain admit = (%v, %v), want (+1ms, true)", tx.Sub(t0), ok)
+	tx, qWait, ok := rl.admit(t0.Add(20*time.Millisecond), 972)
+	if !ok || qWait != 0 || tx.Sub(t0.Add(20*time.Millisecond)) != time.Millisecond {
+		t.Fatalf("post-drain admit = (%v, %v, %v), want (+1ms, 0, true)", tx.Sub(t0), qWait, ok)
 	}
 
 	// Extremely small positive Mbps must not overflow time.Duration negative.
 	tiny := newRateLimiter(1e-12, 10*time.Millisecond)
-	tx1, ok1 := tiny.admit(t0, 1000)
+	tx1, _, ok1 := tiny.admit(t0, 1000)
 	if !ok1 || !tx1.After(t0) {
 		t.Fatalf("tiny rate first admit = (%v, %v), want after t0", tx1.Sub(t0), ok1)
 	}
-	if _, ok2 := tiny.admit(t0, 1000); ok2 {
+	if _, _, ok2 := tiny.admit(t0, 1000); ok2 {
 		t.Fatal("tiny rate second immediate admit should tail-drop")
 	}
 }
@@ -149,9 +150,12 @@ func TestConfigValidation(t *testing.T) {
 		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", UpDelay: -1},
 		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", DownJitter: -1},
 		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", UpJitter: maxDurationArg + 1},
-		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", UpLoss: 1.0},
+		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", UpLoss: 1.01},
 		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", DownLoss: -0.1},
 		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", LossCorr: 1.0},
+		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", UpLossCorr: 1.0},
+		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", UpRateMode: "bogus"},
+		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", DownBurstBytes: -1},
 		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", UpMbps: -1},
 		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", UpMbps: math.Inf(1)},
 		{ListenAddr: "127.0.0.1:0", TargetAddr: "127.0.0.1:9", DownMbps: math.Inf(1)},
@@ -561,7 +565,7 @@ func TestParseRouteAndParseStep(t *testing.T) {
 		"10s:",
 		"10s:up-delay",
 		"10s:unknown=1",
-		"10s:up-loss=1.0",
+		"10s:up-loss=1.01",
 		"10s:loss-corr=0.999",
 		"10s:down-mbps=-5",
 		"10s:queue-ms=0",
@@ -801,10 +805,10 @@ func TestRateLimiterPolicerTokenBucket(t *testing.T) {
 	admitted := 0
 	dropped := 0
 	for i := 0; i < 10; i++ {
-		tx, ok := rl.admit(t0, 972)
+		tx, qWait, ok := rl.admit(t0, 972)
 		if ok {
-			if !tx.Equal(t0) {
-				t.Fatalf("policer pkt %d added delay %v, want 0", i, tx.Sub(t0))
+			if !tx.Equal(t0) || qWait != 0 {
+				t.Fatalf("policer pkt %d added delay (%v, q=%v), want 0", i, tx.Sub(t0), qWait)
 			}
 			admitted++
 		} else {
@@ -817,13 +821,13 @@ func TestRateLimiterPolicerTokenBucket(t *testing.T) {
 
 	// After 2ms, 2000B of tokens refill => admits 2 more packets, drops the 3rd.
 	t1 := t0.Add(2 * time.Millisecond)
-	if tx, ok := rl.admit(t1, 972); !ok || !tx.Equal(t1) {
-		t.Fatalf("refill pkt 1 = (%v, %v), want (t1, true)", tx, ok)
+	if tx, qWait, ok := rl.admit(t1, 972); !ok || qWait != 0 || !tx.Equal(t1) {
+		t.Fatalf("refill pkt 1 = (%v, %v, %v), want (t1, 0, true)", tx, qWait, ok)
 	}
-	if tx, ok := rl.admit(t1, 972); !ok || !tx.Equal(t1) {
-		t.Fatalf("refill pkt 2 = (%v, %v), want (t1, true)", tx, ok)
+	if tx, qWait, ok := rl.admit(t1, 972); !ok || qWait != 0 || !tx.Equal(t1) {
+		t.Fatalf("refill pkt 2 = (%v, %v, %v), want (t1, 0, true)", tx, qWait, ok)
 	}
-	if _, ok := rl.admit(t1, 972); ok {
+	if _, _, ok := rl.admit(t1, 972); ok {
 		t.Fatal("refill pkt 3 should be dropped by policer")
 	}
 }
@@ -905,4 +909,475 @@ func TestEmulatorPolicerZeroQueueDelayAndJSONStats(t *testing.T) {
 	if _, err := ParseStep("5s:rate-mode=bogus"); err == nil {
 		t.Fatal("expected error for invalid rate-mode")
 	}
+}
+
+func TestAsymmetricImpairmentAndSymmetricInheritance(t *testing.T) {
+	// 1. Verify Config.resolvedParams symmetric inheritance & directional overrides.
+	cfg := Config{
+		ListenAddr:   "127.0.0.1:0",
+		TargetAddr:   "127.0.0.1:9",
+		Delay:        50 * time.Millisecond,
+		DownDelay:    130 * time.Millisecond, // +80ms reverse-only delay
+		Jitter:       2 * time.Millisecond,
+		DownJitter:   10 * time.Millisecond,
+		Loss:         0.05,
+		DownLoss:     0.70,
+		LossCorr:     0.20,
+		DownLossCorr: 0.65,
+		Mbps:         100,
+		UpMbps:       40,
+		RateMode:     RateModeShaper,
+		UpRateMode:   RateModePolicer,
+		QueueDepth:   80 * time.Millisecond,
+		DownQueueDepth: 120 * time.Millisecond,
+		BurstBytes:   16384,
+		UpBurstBytes: 8192,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid asymmetric config failed: %v", err)
+	}
+	lp := cfg.resolvedParams()
+	if lp.upDelay != 50*time.Millisecond || lp.downDelay != 130*time.Millisecond {
+		t.Fatalf("delays = (%v, %v), want (50ms, 130ms)", lp.upDelay, lp.downDelay)
+	}
+	if lp.upJitter != 2*time.Millisecond || lp.downJitter != 10*time.Millisecond {
+		t.Fatalf("jitters = (%v, %v), want (2ms, 10ms)", lp.upJitter, lp.downJitter)
+	}
+	if lp.upLoss != 0.05 || lp.downLoss != 0.70 {
+		t.Fatalf("losses = (%v, %v), want (0.05, 0.70)", lp.upLoss, lp.downLoss)
+	}
+	if lp.upLossCorr != 0.20 || lp.downLossCorr != 0.65 {
+		t.Fatalf("corrs = (%v, %v), want (0.20, 0.65)", lp.upLossCorr, lp.downLossCorr)
+	}
+	if lp.upMbps != 40 || lp.downMbps != 100 {
+		t.Fatalf("rates = (%v, %v), want (40, 100)", lp.upMbps, lp.downMbps)
+	}
+	if lp.upRateMode != RateModePolicer || lp.downRateMode != RateModeShaper {
+		t.Fatalf("modes = (%v, %v), want (policer, shaper)", lp.upRateMode, lp.downRateMode)
+	}
+	if lp.upQueueDepth != 80*time.Millisecond || lp.downQueueDepth != 120*time.Millisecond {
+		t.Fatalf("queueDepths = (%v, %v), want (80ms, 120ms)", lp.upQueueDepth, lp.downQueueDepth)
+	}
+	if lp.upBurstBytes != 8192 || lp.downBurstBytes != 16384 {
+		t.Fatalf("bursts = (%d, %d), want (8192, 16384)", lp.upBurstBytes, lp.downBurstBytes)
+	}
+
+	// 2. Live UDP test: +80ms reverse-only delay + 70% down / 0% up loss +
+	//    uplink policer vs downlink shaper.
+	srv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvDone := make(chan struct{})
+	var upOWDNs atomic.Int64
+	go func() {
+		defer close(srvDone)
+		buf := make([]byte, 2048)
+		for {
+			n, addr, rerr := srv.ReadFromUDPAddrPort(buf)
+			if rerr != nil {
+				return
+			}
+			if n >= 8 && upOWDNs.Load() == 0 {
+				sentNs := int64(binary.BigEndian.Uint64(buf[:8]))
+				upOWDNs.CompareAndSwap(0, time.Since(time.Unix(0, sentNs)).Nanoseconds())
+			}
+			_, _ = srv.WriteToUDPAddrPort(buf[:n], addr)
+		}
+	}()
+	defer func() {
+		_ = srv.Close()
+		<-srvDone
+	}()
+
+	emu, err := Start(Config{
+		ListenAddr:   "127.0.0.1:0",
+		TargetAddr:   srv.LocalAddr().String(),
+		UpDelay:      0,
+		DownDelay:    80 * time.Millisecond,
+		UpLoss:       0,
+		DownLoss:     0.70,
+		UpMbps:       8.0,
+		UpRateMode:   RateModePolicer,
+		UpBurstBytes: 64 << 10,
+		DownMbps:     8.0,
+		DownRateMode: RateModeShaper,
+		QueueDepth:   40 * time.Millisecond,
+		Seed:         101,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer emu.Close()
+
+	cli, err := net.DialUDP("udp4", nil, emu.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	pkt := make([]byte, 972)
+	const total = 100
+	for i := 0; i < total; i++ {
+		binary.BigEndian.PutUint64(pkt[:8], uint64(time.Now().UnixNano()))
+		if _, err := cli.Write(pkt); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Read at least one reply and verify reverse-only delay inflated RTT >= 70ms while forward OWD < 35ms.
+	rbuf := make([]byte, 2048)
+	var gotReply bool
+	var sampleRTT time.Duration
+	_ = cli.SetReadDeadline(time.Now().Add(time.Second))
+	for {
+		n, rerr := cli.Read(rbuf)
+		if rerr != nil {
+			break
+		}
+		if n >= 8 && !gotReply {
+			sentNs := int64(binary.BigEndian.Uint64(rbuf[:8]))
+			sampleRTT = time.Since(time.Unix(0, sentNs))
+			gotReply = true
+			_ = cli.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		}
+	}
+	if !gotReply {
+		t.Fatal("expected at least one reply under 70% downlink loss")
+	}
+	if sampleRTT < 70*time.Millisecond {
+		t.Fatalf("RTT = %v, want >= 70ms (80ms reverse-only delay)", sampleRTT)
+	}
+	if time.Duration(upOWDNs.Load()) > 40*time.Millisecond {
+		t.Fatalf("forward OWD = %v, want < 40ms (0ms uplink delay)", time.Duration(upOWDNs.Load()))
+	}
+
+	st := emu.Stats()
+	if st.Up.LossDrop != 0 {
+		t.Fatalf("expected 0 uplink loss drops (UpLoss=0), got %d", st.Up.LossDrop)
+	}
+	if st.Up.QueueMax != 0 {
+		t.Fatalf("uplink policer reported non-zero QueueMax = %v", st.Up.QueueMax)
+	}
+	if st.Down.LossDrop < 45 || st.Down.LossDrop > 92 {
+		t.Fatalf("downlink LossDrop = %d/%d, want ~70%%", st.Down.LossDrop, st.Down.RxPkts)
+	}
+	if st.Down.LossBurst.Runs == 0 || st.Down.LossBurst.MaxRun == 0 {
+		t.Fatalf("expected non-empty downlink LossBurst stats, got %+v", st.Down.LossBurst)
+	}
+}
+
+func TestBlackout100PctAndParseSteps(t *testing.T) {
+	// Verify ParseSteps handles comma-separated and semicolon-separated multi-steps + symmetric/directional keys.
+	steps, err := ParseSteps("3s:loss=1,4s:loss=0")
+	if err != nil {
+		t.Fatalf("ParseSteps blackout failed: %v", err)
+	}
+	if len(steps) != 2 || steps[0].At != 3*time.Second || *steps[0].UpLoss != 1 || *steps[0].DownLoss != 1 ||
+		steps[1].At != 4*time.Second || *steps[1].UpLoss != 0 || *steps[1].DownLoss != 0 {
+		t.Fatalf("unexpected parsed blackout steps: %+v", steps)
+	}
+
+	stepsSemi, err := ParseSteps("1s:delay=20ms,down-delay=100ms,up-rate=50,up-rate-mode=policer;2s:loss=1;3s:loss=0,down-rate-mode=shaper,down-queue-ms=120")
+	if err != nil {
+		t.Fatalf("ParseSteps semicolon failed: %v", err)
+	}
+	if len(stepsSemi) != 3 || *stepsSemi[0].UpDelay != 20*time.Millisecond || *stepsSemi[0].DownDelay != 100*time.Millisecond ||
+		*stepsSemi[0].UpMbps != 50 || *stepsSemi[0].UpRateMode != RateModePolicer ||
+		*stepsSemi[2].DownRateMode != RateModeShaper || *stepsSemi[2].DownQueueDepth != 120*time.Millisecond {
+		t.Fatalf("unexpected semicolon steps: %+v", stepsSemi)
+	}
+
+	for _, bad := range []string{"", "   ", "3s:loss=1.1", "3s:up-rate-mode=invalid", "3s:up-queue-ms=0", "3s:loss=1,:loss=0"} {
+		if _, err := ParseSteps(bad); err == nil {
+			t.Fatalf("ParseSteps(%q) expected error", bad)
+		}
+	}
+
+	// Live Emulator 100% blackout outage and recovery.
+	echo, stopEcho := startUDPEcho(t)
+	defer stopEcho()
+
+	sched, err := ParseSteps("70ms:loss=1,210ms:loss=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fired := make(chan int, 4)
+	emu, err := Start(Config{
+		ListenAddr: "127.0.0.1:0",
+		TargetAddr: echo.LocalAddr().String(),
+		Schedule:   sched,
+		OnStep:     func(idx int, _ PathStep) { fired <- idx },
+		Seed:       7,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer emu.Close()
+
+	cli, err := net.DialUDP("udp4", nil, emu.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	probe := func(msg string, wait time.Duration) bool {
+		_, _ = cli.Write([]byte(msg))
+		_ = cli.SetReadDeadline(time.Now().Add(wait))
+		buf := make([]byte, 64)
+		n, rerr := cli.Read(buf)
+		return rerr == nil && string(buf[:n]) == msg
+	}
+
+	// Phase 0: clean delivery before blackout.
+	if !probe("before", 200*time.Millisecond) {
+		t.Fatal("expected delivery before blackout")
+	}
+
+	// Wait for blackout step (At=70ms).
+	if got := <-fired; got != 0 {
+		t.Fatalf("expected step 0, got %d", got)
+	}
+
+	// Phase 1: 100% blackout — zero packets must pass through.
+	for i := 0; i < 20; i++ {
+		if _, err := cli.Write([]byte("blackout")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = cli.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	buf := make([]byte, 64)
+	if n, rerr := cli.Read(buf); rerr == nil {
+		t.Fatalf("leaked packet %q during 100%% blackout", string(buf[:n]))
+	}
+	midSt := emu.Stats()
+	if midSt.Up.LossDrop < 20 || midSt.Up.LossBurst.MaxRun < 20 {
+		t.Fatalf("expected >=20 consecutive drops during ongoing blackout, got %+v", midSt.Up)
+	}
+
+	// Wait for recovery step (At=210ms).
+	if got := <-fired; got != 1 {
+		t.Fatalf("expected step 1, got %d", got)
+	}
+
+	// Phase 2: clean delivery resumes immediately after blackout ends.
+	if !probe("after", 300*time.Millisecond) {
+		t.Fatal("expected clean recovery after blackout")
+	}
+	endSt := emu.Stats()
+	if endSt.Up.LossBurst.Runs != 1 || endSt.Up.LossBurst.MaxRun < 20 {
+		t.Fatalf("expected 1 completed blackout burst run >=20, got %+v", endSt.Up.LossBurst)
+	}
+}
+
+func TestQueueDepthHistogramAndLossBurstTelemetry(t *testing.T) {
+	// 1. Direct unit check of queue histogram P50/P95/Max invariants.
+	var qh atomicQueueHist
+	for i := 0; i < 100; i++ {
+		qh.record(time.Duration(i) * time.Millisecond)
+	}
+	p50, p95, maxQ := qh.percentiles()
+	if p50 < 45*time.Millisecond || p50 > 55*time.Millisecond {
+		t.Fatalf("queue P50 = %v, want ~50ms", p50)
+	}
+	if p95 < 90*time.Millisecond || p95 > 99*time.Millisecond {
+		t.Fatalf("queue P95 = %v, want ~95ms", p95)
+	}
+	if maxQ != 99*time.Millisecond {
+		t.Fatalf("queue Max = %v, want 99ms", maxQ)
+	}
+
+	// 2. End-to-end shaper queue depth + GE burst-run histogram + JSON schema check.
+	echo, stopEcho := startUDPEcho(t)
+	defer stopEcho()
+
+	emu, err := Start(Config{
+		ListenAddr: "127.0.0.1:0",
+		TargetAddr: echo.LocalAddr().String(),
+		UpMbps:     8.0, // 1000 B/ms -> 972+28B = 1ms/pkt
+		QueueDepth: 30 * time.Millisecond,
+		UpLoss:     0.25,
+		LossCorr:   0.70,
+		DropFirst:  true,
+		Seed:       42,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer emu.Close()
+
+	cli, err := net.DialUDP("udp4", nil, emu.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	payload := make([]byte, 972)
+	for round := 0; round < 20; round++ {
+		for i := 0; i < 40; i++ {
+			_, _ = cli.Write(payload)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	deadline := time.Now().Add(time.Second)
+	var st Stats
+	for time.Now().Before(deadline) {
+		st = emu.Stats()
+		if st.Up.RxPkts == 800 && st.Up.TxPkts+st.Up.LossDrop+st.Up.QueueDrop == 800 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if st.Up.QueueMax <= 0 || st.Up.QueueP95 <= 0 || st.Up.QueueP50 > st.Up.QueueP95 || st.Up.QueueP95 > st.Up.QueueMax {
+		t.Fatalf("unexpected shaper queue percentiles: p50=%v p95=%v max=%v", st.Up.QueueP50, st.Up.QueueP95, st.Up.QueueMax)
+	}
+	if st.Up.QueueMax > 31*time.Millisecond {
+		t.Fatalf("shaper QueueMax = %v exceeded QueueDepth 30ms", st.Up.QueueMax)
+	}
+	if st.Up.LossBurst.Runs == 0 || st.Up.LossBurst.MaxRun < 2 || st.Up.LossBurst.MeanRun < 1.5 {
+		t.Fatalf("unexpected GE burst telemetry: %+v", st.Up.LossBurst)
+	}
+	var histSum uint64
+	for _, c := range st.Up.LossBurst.Hist {
+		histSum += c
+	}
+	if histSum != st.Up.LossBurst.Runs {
+		t.Fatalf("burst hist sum %d != Runs %d", histSum, st.Up.LossBurst.Runs)
+	}
+	if st.Up.TxMbps(st.Elapsed) <= 0 || st.Up.WireMbps(st.Elapsed) <= 0 {
+		t.Fatalf("expected positive WireMbps/TxMbps helpers")
+	}
+
+	raw := st.JSON("FINAL", true)
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, raw)
+	}
+	up := parsed["up"].(map[string]any)
+	if up["queue_max_ms"].(float64) <= 0 || up["queue_p95_ms"].(float64) <= 0 {
+		t.Fatalf("missing queue_p95_ms/queue_max_ms in JSON: %+v", up)
+	}
+	burst := up["loss_burst"].(map[string]any)
+	if uint64(burst["runs"].(float64)) != st.Up.LossBurst.Runs {
+		t.Fatalf("json loss_burst runs mismatch: %+v", burst)
+	}
+}
+
+func TestEmulatorIPv6AndDualStackBatchIO(t *testing.T) {
+	// Test IPv6 loopback ([::1]) and dual-stack ([::] receiving IPv4) through recvmmsg/sendmmsg.
+	echo6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	echo6Done := make(chan struct{})
+	go func() {
+		defer close(echo6Done)
+		buf := make([]byte, 2048)
+		for {
+			n, addr, rerr := echo6.ReadFromUDPAddrPort(buf)
+			if rerr != nil {
+				return
+			}
+			_, _ = echo6.WriteToUDPAddrPort(buf[:n], addr)
+		}
+	}()
+	defer func() {
+		_ = echo6.Close()
+		<-echo6Done
+	}()
+
+	t.Run("IPv6Loopback", func(t *testing.T) {
+		emu, err := Start(Config{
+			ListenAddr: "[::1]:0",
+			TargetAddr: echo6.LocalAddr().String(),
+			UpDelay:    2 * time.Millisecond,
+			DownDelay:  2 * time.Millisecond,
+			Seed:       11,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer emu.Close()
+
+		cli, err := net.DialUDP("udp6", nil, emu.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+
+		const count = 40
+		var pkt [16]byte
+		for i := uint32(0); i < count; i++ {
+			binary.BigEndian.PutUint32(pkt[:4], i)
+			if _, err := cli.Write(pkt[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := 0
+		rbuf := make([]byte, 64)
+		deadline := time.Now().Add(time.Second)
+		for got < count && time.Now().Before(deadline) {
+			_ = cli.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			n, rerr := cli.Read(rbuf)
+			if rerr != nil {
+				break
+			}
+			if n == len(pkt) {
+				got++
+			}
+		}
+		if got != count {
+			t.Fatalf("IPv6 echoed %d/%d packets", got, count)
+		}
+	})
+
+	t.Run("DualStackIPv4Client", func(t *testing.T) {
+		echo4, stop4 := startUDPEcho(t)
+		defer stop4()
+
+		emu, err := Start(Config{
+			ListenAddr: "[::]:0",
+			TargetAddr: echo4.LocalAddr().String(),
+			UpDelay:    2 * time.Millisecond,
+			DownDelay:  2 * time.Millisecond,
+			Seed:       12,
+		})
+		if err != nil {
+			t.Skipf("dual-stack [::] listen unavailable: %v", err)
+		}
+		defer emu.Close()
+
+		cli, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: emu.Addr().Port})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+
+		const count = 40
+		var pkt [16]byte
+		for i := uint32(0); i < count; i++ {
+			binary.BigEndian.PutUint32(pkt[:4], i)
+			if _, err := cli.Write(pkt[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := 0
+		rbuf := make([]byte, 64)
+		deadline := time.Now().Add(time.Second)
+		for got < count && time.Now().Before(deadline) {
+			_ = cli.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			n, rerr := cli.Read(rbuf)
+			if rerr != nil {
+				break
+			}
+			if n == len(pkt) {
+				got++
+			}
+		}
+		if got != count {
+			t.Fatalf("dual-stack IPv4 echoed %d/%d packets", got, count)
+		}
+	})
 }

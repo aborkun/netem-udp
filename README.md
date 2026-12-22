@@ -1,18 +1,20 @@
 # netem-udp
 
-A small, deterministic, user-space UDP network emulator in pure Go (stdlib only).
+A small, deterministic, user-space UDP network emulator in pure Go (stdlib only, zero external dependencies).
 
 Useful when you want repeatable A/B benchmarks for UDP/QUIC transports on localhost without touching `tc netem`, root privileges, or Linux network namespaces. Works on Linux, macOS, Windows, and FreeBSD.
 
 ## What it emulates
 
-- Asymmetric uplink/downlink base delay and uniform `±jitter`
+- Symmetric or asymmetric uplink/downlink base delay and uniform `±jitter` (with directional overrides inheriting symmetric defaults)
 - Per-flow RTT skew (`-path-skew`, e.g. multi-path tests with different latencies per client port)
-- Fixed-seed Gilbert-Elliott 2-state Markov burst loss (`-loss-corr=0` reduces to exact i.i.d. loss)
-- Optional per-direction wire-rate cap (`-up-mbps` / `-down-mbps`) in either `shaper` mode (bounded FIFO tail-drop queue with `-queue-ms`, default) or queue-less token-bucket `policer` mode (`-rate-mode policer -burst-bytes`); by default rate limiting runs before transit loss (modeling an egress policer; pass `-drop-first` for a downstream bottleneck after a lossy hop)
-- Multi-route shared bottleneck (`-route listen=target`) so independent servers or transports compete in the same FIFO bottleneck queue, with per-flow counters
-- Timed mid-run path changes (`-step`) and live programmatic updates (`Emulator.Apply`) for RTT steps, loss spikes, and bandwidth shifts
-- Exact global and per-flow packet, loss-drop, queue-drop, and wire-rate counters on `SIGUSR1` (Unix), `-stats-interval`, or exit, as human-readable text or single-line NDJSON (`-json`)
+- Fixed-seed Gilbert-Elliott 2-state Markov burst loss per direction (`-loss-corr`, `-up-loss-corr`, `-down-loss-corr`; `corr=0` reduces to exact i.i.d. loss; `loss=1` models a deterministic 100% blackout)
+- Per-direction wire-rate limiting (`-up-mbps`/`-up-rate`, `-down-mbps`/`-down-rate`) with independent per-direction `shaper` (bounded FIFO tail-drop queue with `-queue-ms`) or queue-less token-bucket `policer` (`-up-rate-mode`/`-down-rate-mode`, `-up-burst-bytes`/`-down-burst-bytes`); by default rate limiting runs before transit loss (pass `-drop-first` for a downstream bottleneck after a lossy hop)
+- Multi-route shared bottleneck (`-route listen=target`) so independent servers or transports compete in the same bottleneck queue, with per-flow counters
+- Timed mid-run path changes (`-step`, including comma/semicolon-separated multi-step sequences such as `3s:loss=1,4s:loss=0` for blackouts) and live programmatic updates (`Emulator.Apply`)
+- Zero-allocation steady-state packet path using `net/netip.AddrPort` (plus Linux `recvmmsg`/`sendmmsg` batching and `SO_RXQ_OVFL` kernel drop telemetry using pure Go stdlib)
+- Exact global and per-flow counters, forwarding throughput (`tx_mbps`), queueing-delay P50/P95/Max (`queue_p50_ms`, `queue_p95_ms`, `queue_max_ms`), kernel socket overflow counters (`sock_drop`), and Gilbert-Elliott loss-burst run-length histograms (`loss_burst`) on `SIGUSR1` (Unix), `-stats-interval`, or exit as text or single-line NDJSON (`-json`)
+- Optional zero-socket deterministic `SimLink` (`netem.NewSim`) sharing the exact same impairment engine for fast virtual-clock multi-seed Go tests
 
 ## Install
 
@@ -27,15 +29,26 @@ Requires Go 1.22+.
 Put `netem-udp` between your UDP client and server:
 
 ```sh
-# 100ms asymmetric RTT, +-10ms downlink jitter, 15% bursty downlink loss, 200 Mbps cap
+# Asymmetric link: +80ms reverse-only delay, 70% downlink / 0% uplink loss,
+# 80 Mbps uplink token-bucket policer + 500 Mbps downlink FIFO shaper
 netem-udp \
   -listen 127.0.0.1:14433 \
   -target 127.0.0.1:4433 \
-  -up-delay 40ms -down-delay 60ms \
-  -down-jitter 10ms \
-  -up-loss 0.05 -down-loss 0.15 -loss-corr 0.4 \
-  -down-mbps 200 -queue-ms 80 \
+  -up-delay 20ms -down-delay 100ms \
+  -up-loss 0 -down-loss 0.70 -down-loss-corr 0.40 \
+  -up-rate 80 -up-rate-mode policer \
+  -down-rate 500 -down-rate-mode shaper -down-queue-ms 80 \
   -seed 42
+```
+
+Timed 1-second 100% blackout outage and recovery:
+
+```sh
+netem-udp \
+  -listen 127.0.0.1:14433 -target 127.0.0.1:4433 \
+  -delay 55ms -rate 100 \
+  -step 3s:loss=1,4s:loss=0 \
+  -json
 ```
 
 Multi-route shared bottleneck fairness test (two independent servers competing over one 60 Mbps / 180 ms FIFO queue, printing per-flow counters automatically):
@@ -44,53 +57,16 @@ Multi-route shared bottleneck fairness test (two independent servers competing o
 netem-udp \
   -route 127.0.0.1:14431=127.0.0.1:4431 \
   -route 127.0.0.1:14432=127.0.0.1:4432 \
-  -up-delay 55ms -down-delay 55ms \
-  -up-mbps 60 -down-mbps 60 -queue-ms 180 \
+  -delay 55ms \
+  -rate 60 -queue-ms 180 \
   -stats-interval 10s
 ```
 
-Timed mid-run path steps (e.g. RTT step-up at 20s, followed by a rate drop + bursty loss spike at 40s):
-
-```sh
-netem-udp \
-  -listen 127.0.0.1:14433 -target 127.0.0.1:4433 \
-  -up-delay 55ms -down-delay 55ms \
-  -down-mbps 100 -queue-ms 120 \
-  -step 20s:up-delay=90ms,down-delay=90ms \
-  -step 40s:down-mbps=40,down-loss=0.15,loss-corr=0.35
-```
-
-Multi-path RTT skew example (round-robin extra one-way delay per client source port):
-
-```sh
-netem-udp \
-  -listen 127.0.0.1:14433 \
-  -target 127.0.0.1:4433 \
-  -up-delay 100ms -down-delay 100ms \
-  -path-skew 0,8,18,32 \
-  -down-loss 0.20 -loss-corr 0.5 \
-  -seed 42
-```
-
-Queue-less ISP token-bucket policer (80 Mbps cap, 256 KiB burst, zero added queueing delay) with NDJSON stats output:
-
-```sh
-netem-udp \
-  -listen 127.0.0.1:14433 \
-  -target 127.0.0.1:4433 \
-  -up-delay 55ms -down-delay 55ms \
-  -down-mbps 80 -rate-mode policer -burst-bytes 262144 \
-  -down-loss 0.10 \
-  -stats-interval 5s -json \
-  -seed 42
-```
-
-Send `SIGUSR1` (on Unix) for a live snapshot, or pass `-stats-interval 5s` for periodic printing (add `-flow-stats` for per-flow lines on single-route runs, or `-json` for single-line NDJSON):
+Send `SIGUSR1` (on Unix) for a live snapshot, or pass `-stats-interval 5s` for periodic printing (add `-flow-stats` for per-flow lines on single-route runs, or `-json` for single-line NDJSON including `queue_p50_ms`/`queue_p95_ms`/`queue_max_ms`, `tx_mbps`, `sock_drop`, and `loss_burst`):
 
 ```text
 [NETEM FINAL] elapsed=15.01s flows=2 | UP rx=18240 tx=17319 lossDrop=921 qDrop=0 (5.05%) wire=1.42Mbps | DN rx=94112 tx=79921 lossDrop=14191 qDrop=0 (15.08%) wire=67.84Mbps
 [NETEM FINAL FLOW 0] route=0 127.0.0.1:51204->127.0.0.1:4431 | UP rx=9120 tx=8660 lossDrop=460 qDrop=0 (5.04%) tx=0.68Mbps | DN rx=47056 tx=39960 lossDrop=7096 qDrop=0 (15.08%) tx=28.81Mbps
-[NETEM FINAL FLOW 1] route=1 127.0.0.1:51205->127.0.0.1:4432 | UP rx=9120 tx=8659 lossDrop=461 qDrop=0 (5.05%) tx=0.68Mbps | DN rx=47056 tx=39961 lossDrop=7095 qDrop=0 (15.08%) tx=28.82Mbps
 ```
 
 ## Loss model
@@ -102,35 +78,54 @@ For loss rate $p \in [0, 1)$ and correlation $c \in [0, 0.99]$:
 - $P(\text{Bad} \mid \text{Good}) = (1 - c)\, p$
 - $P(\text{Bad} \mid \text{Bad}) = p + c(1 - p)$
 
-Stationary loss probability is $p$, with mean drop burst length $\frac{1}{(1 - c)(1 - p)}$. Setting `-loss-corr 0` gives independent Bernoulli($p$) drops.
+Stationary loss probability is $p$, with mean drop burst length $\frac{1}{(1 - c)(1 - p)}$. Setting `corr = 0` gives independent Bernoulli($p$) drops; setting `loss = 1` produces a deterministic 100% blackout.
 
 ## Embedding in Go tests
 
-You can import the root package directly in tests, including multi-route bottlenecks and timed or live steps:
+### Live UDP socket emulator
 
 ```go
-stepDelay := 90 * time.Millisecond
+steps, err := netem.ParseSteps("3s:loss=1,4s:loss=0")
+if err != nil {
+	t.Fatal(err)
+}
 emu, err := netem.Start(netem.Config{
-	Routes: []netem.Route{
-		{ListenAddr: "127.0.0.1:0", TargetAddr: serverA},
-		{ListenAddr: "127.0.0.1:0", TargetAddr: serverB},
-	},
-	UpDelay:    55 * time.Millisecond,
-	DownDelay:  55 * time.Millisecond,
-	DownMbps:   60,
-	QueueDepth: 120 * time.Millisecond,
-	Schedule: []netem.PathStep{
-		{At: 20 * time.Second, UpDelay: &stepDelay, DownDelay: &stepDelay},
-	},
-	Seed: 42,
+	ListenAddr:   "127.0.0.1:0",
+	TargetAddr:   serverAddr,
+	UpDelay:      20 * time.Millisecond,
+	DownDelay:    100 * time.Millisecond,
+	UpMbps:       80,
+	UpRateMode:   netem.RateModePolicer,
+	DownMbps:     500,
+	DownRateMode: netem.RateModeShaper,
+	Schedule:     steps,
+	Seed:         42,
 })
 if err != nil {
 	t.Fatal(err)
 }
 defer emu.Close()
+```
 
-// Point client A at emu.Addrs()[0], client B at emu.Addrs()[1].
-// Or apply a live change at any point via emu.Apply(step).
+### Zero-socket deterministic `SimLink` (virtual clock)
+
+```go
+t0 := time.Unix(1000, 0)
+sim, err := netem.NewSim(netem.Config{
+	UpDelay:    20 * time.Millisecond,
+	DownDelay:  100 * time.Millisecond,
+	DownLoss:   0.70,
+	LossCorr:   0.40,
+	DownMbps:   100,
+	QueueDepth: 80 * time.Millisecond,
+	Seed:       42,
+}, t0)
+if err != nil {
+	t.Fatal(err)
+}
+sim.SendDown(t0, pkt)
+next, ok := sim.NextDown()
+// ... advance virtual clock to next and call sim.PopDown(next)
 ```
 
 ## Flags
@@ -140,17 +135,18 @@ defer emu.Close()
 | `-listen` | `127.0.0.1:14434` | Client-facing UDP listen address (ignored if `-route` is set) |
 | `-target` | `127.0.0.1:4434` | Upstream UDP server target address (ignored if `-route` is set) |
 | `-route` | *(none)* | Repeatable `listen=target` route sharing the same bottleneck |
-| `-up-delay` / `-down-delay` | `150ms` | One-way base delay |
-| `-up-jitter` / `-down-jitter` | `0` | Uniform `±jitter` added to delay |
+| `-delay` / `-up-delay` / `-down-delay` | `150ms` | Symmetric or directional one-way base delay |
+| `-jitter` / `-up-jitter` / `-down-jitter` | `0` | Symmetric or directional uniform `±jitter` |
 | `-path-skew` | `0` | Comma-separated extra one-way delay in ms per flow |
-| `-up-loss` / `-down-loss` | `0` | Loss probability in `[0, 1)` |
-| `-loss-corr` | `0` | Gilbert-Elliott burst correlation in `[0, 0.99]` |
-| `-up-mbps` / `-down-mbps` | `0` | Wire rate cap in Mbps (`0` = unlimited) |
-| `-queue-ms` | `80` | Tail-drop queue horizon in `shaper` mode, or default burst horizon in `policer` mode |
-| `-rate-mode` | `shaper` | Rate limiting mode: `shaper` (FIFO tail-drop queue) or `policer` (queue-less token bucket) |
-| `-burst-bytes` | `0` | Token-bucket burst size in bytes for `-rate-mode policer` (`0` = `rate * queue-ms`, min 4 KiB) |
+| `-loss` / `-up-loss` / `-down-loss` | `0` | Loss probability in `[0, 1]` (`1` = 100% blackout) |
+| `-loss-corr` / `-up-loss-corr` / `-down-loss-corr` | `0` | Gilbert-Elliott burst correlation in `[0, 0.99]` |
+| `-mbps` (`-rate`) / `-up-mbps` (`-up-rate`) / `-down-mbps` (`-down-rate`) | `0` | Wire rate cap in Mbps (`0` = unlimited) |
+| `-queue-ms` / `-up-queue-ms` / `-down-queue-ms` | `80` | Tail-drop queue horizon in `shaper` mode, or default burst horizon in `policer` mode |
+| `-rate-mode` / `-up-rate-mode` / `-down-rate-mode` | `shaper` | Rate limiting mode: `shaper` (FIFO tail-drop queue) or `policer` (queue-less token bucket) |
+| `-burst-bytes` / `-up-burst-bytes` / `-down-burst-bytes` | `0` | Token-bucket burst size in bytes for `policer` mode (`0` = `rate * queue-ms`, min 4 KiB) |
 | `-drop-first` | `false` | Apply loss before rate cap (downstream bottleneck); default caps rate before transit loss |
-| `-step` | *(none)* | Repeatable `<dur>:<key>=<val>[,...]` timed mid-run path step (supports `rate-mode`, `burst-bytes`) |
+| `-sock-buf` | `16777216` (16 MiB) | UDP `SO_RCVBUF`/`SO_SNDBUF` request in bytes (`<=0` leaves OS default) |
+| `-step` | *(none)* | Repeatable `<dur>:<key>=<val>[,...]` timed path step (supports multi-step e.g. `3s:loss=1,4s:loss=0`) |
 | `-idle` | `2m` | Evict idle flows after this duration (`<=0` disables) |
 | `-stats-interval` | `0` | Periodic stats interval (`0` = signal/exit only) |
 | `-flow-stats` | `false` | Print per-flow counters on snapshots/exit (always enabled with >1 `-route`) |
